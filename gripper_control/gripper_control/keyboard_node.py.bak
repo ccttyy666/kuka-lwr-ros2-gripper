@@ -1,0 +1,66 @@
+import tkinter as tk
+
+import rclpy
+from rclpy.node import Node
+from std_msgs.msg import String
+
+
+class GripperKeyboardNode(Node):
+    def __init__(self):
+        super().__init__('gripper_keyboard_node')
+        self.pub = self.create_publisher(String, '/gripper/command', 10)
+        self.create_subscription(String, '/gripper/state', self.on_state, 10)
+        self.create_subscription(String, '/gripper/event', self.on_event, 10)
+        self.state = 'UNKNOWN'
+        self.waiting_ack = False
+
+        self.root = tk.Tk()
+        self.root.title('ROS 2 Gripper Controller')
+        self.root.geometry('420x240')
+        tk.Label(self.root, text='GRIPPER CONTROL', font=('Arial', 20, 'bold')).pack(pady=20)
+        self.label = tk.Label(self.root, text='UNKNOWN', fg='orange', font=('Arial', 28, 'bold'))
+        self.label.pack(pady=10)
+        tk.Label(self.root, text='Press SPACE to OPEN / CLOSE').pack(pady=10)
+        self.root.bind('<space>', self.toggle)
+        self.root.protocol('WM_DELETE_WINDOW', self.root.quit)
+        self.root.after(30, self.pump_ros)
+
+    def on_state(self, msg):
+        self.state = msg.data
+        colors = {'OPEN': 'green', 'CLOSED': 'red', 'UNKNOWN': 'orange'}
+        self.label.config(text=self.state, fg=colors.get(self.state, 'orange'))
+        if self.state == 'UNKNOWN':
+            self.waiting_ack = False
+
+    def on_event(self, msg):
+        if msg.data in ('COMMAND_ACK', 'ACK_MISMATCH', 'ACK_TIMEOUT', 'SERIAL_ERROR'):
+            self.waiting_ack = False
+        if msg.data == 'ACK_TIMEOUT':
+            self.label.config(text='ACK TIMEOUT', fg='red')
+
+    def toggle(self, event=None):
+        if self.state not in ('OPEN', 'CLOSED') or self.waiting_ack:
+            return
+        self.pub.publish(String(data='CLOSE' if self.state == 'OPEN' else 'OPEN'))
+        self.waiting_ack = True
+
+    def pump_ros(self):
+        rclpy.spin_once(self, timeout_sec=0)
+        self.root.after(30, self.pump_ros)
+
+    def run(self):
+        self.root.mainloop()
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = GripperKeyboardNode()
+    try:
+        node.run()
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

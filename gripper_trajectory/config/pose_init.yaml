@@ -1,0 +1,36 @@
+pose_init_node:
+  ros__parameters:
+
+    # Joint names
+    joint_names:
+      - lwr_a1_joint
+      - lwr_a2_joint
+      - lwr_e1_joint
+      - lwr_a3_joint
+      - lwr_a4_joint
+      - lwr_a5_joint
+      - lwr_a6_joint
+
+    # Target joint positions (rad)
+    target_joint_positions:
+      - -0.43599
+      -  0.72318
+      - -0.53115
+      - -1.39626
+      -  0.40051
+      -  1.11764
+      - -0.64213
+
+    # Dynamic trajectory duration
+    min_trajectory_duration: 3.0
+    max_joint_velocity: 0.2
+    max_joint_acceleration: 0.5
+    duration_safety_factor: 1.2
+
+    # Additional_execution time
+    execution_timeout_margin: 5.0
+
+    # Target reaching tolerances
+    position_tolerance: 0.01
+    velocity_tolerance: 0.01
+

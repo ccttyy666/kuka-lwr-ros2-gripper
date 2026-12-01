@@ -1,0 +1,1230 @@
+/***********************************************************************
+ * Author: Tingyu
+ * Filename: smooth_traj.cpp
+ * Function: This node is the upper node of one_task_inverse_kinematics, 
+ *           which is designed to publish command for one_task controller.
+ *           
+ *           
+ * Node:     rosrun gripper_trajectory smooth_traj
+ ************************************************************************/
+/*
+ * ultrasound_traj_node.cpp
+ *
+ * Subscribes to /ee_action (geometry_msgs/Twist) for a relative 6-DoF delta:
+ *   linear.x/y/z  -> dx, dy, dz  [metres]
+ *   angular.x/y/z -> droll, dpitch, dyaw  [radians]
+ *
+ * On receipt, executes one smooth (5th-order polynomial) step from the
+ * current EE pose to (current + delta), then holds the target pose and
+ * waits for the next action.
+ *
+ * Topic in  : /ee_action            (geometry_msgs/Twist)
+ * Topic in  : /cartesian_position/pose/end_effector  (lwr_controllers/PoseRPY)
+ * Topic out : /lwr/one_task_inverse_kinematics/command (lwr_controllers/PoseRPY)
+ */
+
+#include "rclcpp/rclcpp.hpp"
+#include "std_msgs/msg/float64.hpp"
+#include "geometry_msgs/msg/twist.hpp"
+#include "lwr_controllers/msg/pose_rpy.hpp"
+#include "lwr_controllers/msg/pose_rpy_stamped.hpp"
+
+#include "geometry_msgs/msg/twist.hpp"
+//  kuka-lwr Controllers Msgs
+#include "lwr_controllers/msg/arm_state.hpp"
+//  Eigen lib
+#include <Eigen/Core>
+#include <Eigen/Geometry>   // AngleAxisd, rotation-matrix composition
+
+#include <math.h>
+#include <cmath>
+#include <algorithm>
+#include <functional>
+#include <memory>
+#include "sensor_msgs/msg/joint_state.hpp"
+#include <array>
+#include <string>
+#include <map>
+#include <urdf/model.h>
+#include <stdexcept>
+#include <chrono>
+
+// for calculating the joint limit
+#include <kdl_parser/kdl_parser.hpp>
+#include <kdl/tree.hpp>
+#include <kdl/chain.hpp>
+#include <kdl/jntarray.hpp>
+#include <kdl/jacobian.hpp>
+#include <kdl/chainfksolverpos_recursive.hpp>
+#include <kdl/chainjnttojacsolver.hpp>
+#include <Eigen/SVD>
+#include <limits>
+#include <vector>
+
+
+
+using namespace std;
+
+class SmoothTrajNode {
+
+private:
+    rclcpp::Node::SharedPtr nh = std::make_shared<rclcpp::Node>("smooth_traj_node");
+    rclcpp::SubscriptionBase::SharedPtr sub_pose;    // current EE pose
+    rclcpp::SubscriptionBase::SharedPtr sub_action;  // incoming 6-DoF action
+    rclcpp::SubscriptionBase::SharedPtr sub_target_pose; // absolute target pose
+
+
+
+    Eigen::Matrix3d rpy_to_rotation(double roll, double pitch, double yaw) {
+        return (Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ())
+            * Eigen::AngleAxisd(pitch, Eigen::Vector3d::UnitY())
+            * Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX())).toRotationMatrix();
+    }
+
+    rclcpp::Publisher<lwr_controllers::msg::PoseRPY>::SharedPtr pub_command; // pose command to controller
+
+    lwr_controllers::msg::PoseRPY command_msg;
+
+    // ── current EE state ────────────────────────────────────────────────────
+    double ee_x, ee_y, ee_z;
+    double ee_roll, ee_pitch, ee_yaw;
+
+    // ── step execution state ─────────────────────────────────────────────────
+    bool pose_initialized = false;  // true after first pose callback
+    bool action_pending   = false;  // a new action has been received
+    bool executing        = false;  // currently interpolating a step
+    bool settling          = false;  // trajectory finished
+
+
+    // Goal tolerance and settling timeout
+    static constexpr double POSITION_TOLERANCE = 0.001;    // m
+    static constexpr double ORIENTATION_TOLERANCE = 0.01;  // rad
+    static constexpr double SETTLING_TIMEOUT = 10.0;         // s
+    static constexpr double SETTLING_DURATION = 0.1;        // s
+
+    bool motion_fault = false;
+    bool within_tolerance = false;
+
+    rclcpp::Time settling_start_time{0, 0, RCL_ROS_TIME};
+    rclcpp::Time tolerance_start_time{0, 0, RCL_ROS_TIME};
+
+    // start pose for the current step
+    double xs, ys, zs;
+
+    // target pose for the current step (rt/pt/yt_ kept for logging only)
+    double xt, yt, zt, rt, pt, yt_;
+
+    // start/target orientation, interpolated via slerp (avoids Euler-angle
+    // wraparound and gimbal-lock artefacts that independent roll/pitch/yaw
+    // interpolation is prone to)
+    Eigen::Quaterniond q_start, q_target;
+
+    // wall-clock time the current step began; timing is driven off elapsed
+    // time, not a per-callback counter, so it stays correct regardless of the
+    // actual /cartesian_position/pose/end_effector publish rate (measured
+    // ~200 Hz here, not the 100 Hz previously assumed)
+    rclcpp::Time step_start_time{0, 0, RCL_ROS_TIME};
+
+    // ── trajectory parameters ────────────────────────────────────────────────
+    // Trajectory parameters
+    double T = 1.0;
+
+    static constexpr double MIN_DURATION = 0.5;       // s
+    static constexpr double MAX_LINEAR_SPEED = 0.05;  // m/s
+    static constexpr double MAX_ANGULAR_SPEED = 0.3;  // rad/s
+    static constexpr double MAX_LINEAR_ACC = 0.1;    // m/s^2
+    static constexpr double MAX_ANGULAR_ACC = 0.5;   // rad/s^2
+
+    // ── safety limits ────────────────────────────────────────────────────────
+    // Edit these two values to change the per-step safety thresholds.
+    // The incoming /ee_action is silently clamped to these magnitudes;
+    // direction is preserved.
+    static constexpr double MAX_LINEAR_STEP  = 0.25;  // [m]   max translation magnitude per step
+    static constexpr double MAX_ANGULAR_STEP = 2;  // [rad] max rotation magnitude per step
+    // static constexpr double MAX_LINEAR_STEP  = 0.05;  // [m]   max translation magnitude per step
+    // static constexpr double MAX_ANGULAR_STEP = 0.10;  // [rad] max rotation magnitude per step
+
+    void capture_start_pose() {
+        xs = ee_x;
+        ys = ee_y;
+        zs = ee_z;
+
+        q_start = Eigen::Quaterniond(rpy_to_rotation(ee_roll, ee_pitch, ee_yaw)).normalized();
+    }
+
+    double calculate_duration() {
+        double linear_distance = Eigen::Vector3d(xt - xs, yt - ys, zt - zs).norm();
+        double angular_distance = q_start.angularDistance(q_target);
+
+        constexpr double V_FACTOR = 1.875;
+        constexpr double A_FACTOR = 10.0 / 1.7320508075688772;
+
+        double t_linear_vel = V_FACTOR * linear_distance / MAX_LINEAR_SPEED;
+        double t_linear_acc = std::sqrt(A_FACTOR * linear_distance / MAX_LINEAR_ACC);
+        double t_angular_vel = V_FACTOR * angular_distance / MAX_ANGULAR_SPEED;
+        double t_angular_acc = std::sqrt(A_FACTOR * angular_distance / MAX_ANGULAR_ACC);
+
+        return std::max({MIN_DURATION, t_linear_vel, t_linear_acc, t_angular_vel, t_angular_acc});
+    }
+
+    double calculate_position_error() {
+        return Eigen::Vector3d(xt - ee_x, yt - ee_y, zt - ee_z).norm();
+    }
+
+    double calculate_orientation_error() {
+        Eigen::Quaterniond q_current(rpy_to_rotation(ee_roll, ee_pitch, ee_yaw));
+        return q_current.normalized().angularDistance(q_target);
+    }
+
+    bool is_target_reached() {
+        double position_error = calculate_position_error();
+        double orientation_error = calculate_orientation_error();
+
+        return position_error <= POSITION_TOLERANCE && orientation_error <= ORIENTATION_TOLERANCE;
+    }
+
+    bool can_accept_action() {
+        if (!pose_initialized) {
+            RCLCPP_WARN(nh->get_logger(), "Pose not initialized. Ignoring action.");
+            return false;
+        }
+
+        if (motion_fault) {
+            RCLCPP_WARN(nh->get_logger(), "Motion fault. Ignoring action.");
+            return false;
+        }
+
+        if (executing || action_pending || settling) {
+            RCLCPP_WARN(nh->get_logger(), "Previous action not completed. Ignoring action.");
+            return false;
+        }
+
+        if (!joint_state_initialized) {
+            RCLCPP_WARN(nh->get_logger(), "Joint states not initialized. Ignoring action.");
+            return false;
+        }
+
+        if (!check_motion_safety()) {
+            RCLCPP_WARN(nh->get_logger(), "Motion safety check failed. Ignoring action.");
+            return false;
+        }
+
+        return true;
+    }
+
+    // Joint state feedback
+    rclcpp::SubscriptionBase::SharedPtr sub_joint_states;
+
+    static constexpr size_t NUM_JOINTS = 7;
+
+    const std::array<std::string, NUM_JOINTS> joint_names = {
+        "lwr_a1_joint", "lwr_a2_joint", "lwr_e1_joint", "lwr_a3_joint",
+        "lwr_a4_joint", "lwr_a5_joint", "lwr_a6_joint"
+    };
+
+    Eigen::Matrix<double, 7, 1> joint_positions = Eigen::Matrix<double, 7, 1>::Zero();
+    Eigen::Matrix<double, 7, 1> joint_velocities = Eigen::Matrix<double, 7, 1>::Zero();
+
+    bool joint_state_initialized = false;
+
+    std::chrono::steady_clock::time_point last_joint_state_time;
+
+    // Joint limits from URDF
+    Eigen::Matrix<double, 7, 1> joint_lower_limits;
+    Eigen::Matrix<double, 7, 1> joint_upper_limits;
+    Eigen::Matrix<double, 7, 1> joint_velocity_limits;
+    // Safe joint position limits
+    Eigen::Matrix<double, 7, 1> joint_safe_lower_limits;
+    Eigen::Matrix<double, 7, 1> joint_safe_upper_limits;
+
+    bool joint_limits_initialized = false;
+
+    // Load joint limits from URDF
+    void load_joint_limits() {
+        std::string robot_description = nh->declare_parameter<std::string>("robot_description", "");
+
+        if (robot_description.empty()) {
+            throw std::runtime_error("robot_description is empty.");
+        }
+
+        urdf::Model model;
+        if (!model.initString(robot_description)) {
+            throw std::runtime_error("Failed to parse robot_description.");
+        }
+
+        for (size_t i = 0; i < NUM_JOINTS; ++i) {
+            auto joint = model.getJoint(joint_names[i]);
+
+            if (!joint || !joint->limits || joint->type != urdf::Joint::REVOLUTE) {
+                throw std::runtime_error("Invalid joint or missing limits: " + joint_names[i]);
+            }
+
+            joint_lower_limits(i) = joint->limits->lower;
+            joint_upper_limits(i) = joint->limits->upper;
+            joint_velocity_limits(i) = joint->limits->velocity;
+
+            if (!std::isfinite(joint_lower_limits(i)) || !std::isfinite(joint_upper_limits(i)) || !std::isfinite(joint_velocity_limits(i)) ||
+                joint_lower_limits(i) >= joint_upper_limits(i) || joint_velocity_limits(i) <= 0.0) {
+                throw std::runtime_error("Invalid joint limits: " + joint_names[i]);
+            }
+
+            // RCLCPP_INFO(nh->get_logger(), "%s: lower=%.4f rad, upper=%.4f rad, velocity=%.4f rad/s", joint_names[i].c_str(), joint_lower_limits(i), joint_upper_limits(i), joint_velocity_limits(i));
+        
+            // Calculate safe joint limits
+            joint_safe_lower_limits(i) = joint_lower_limits(i) + JOINT_LIMIT_MARGIN;
+            joint_safe_upper_limits(i) = joint_upper_limits(i) - JOINT_LIMIT_MARGIN;
+
+            if (joint_safe_lower_limits(i) >= joint_safe_upper_limits(i)) {
+                throw std::runtime_error("Invalid joint safety margin: " + joint_names[i]);
+            }
+
+            RCLCPP_INFO(nh->get_logger(), "%s: safe range [%.4f, %.4f] rad", joint_names[i].c_str(), joint_safe_lower_limits(i), joint_safe_upper_limits(i));
+        }
+
+        joint_limits_initialized = true;
+        RCLCPP_INFO(nh->get_logger(), "Joint limits initialized successfully.");
+    }
+
+    // Joint safety parameters
+    static constexpr double JOINT_LIMIT_MARGIN = 0.174532925; // 10 deg
+    // Feedback safety parameters
+    static constexpr double JOINT_STATE_TIMEOUT = 0.2; // s
+    static constexpr double POSE_TIMEOUT = 0.2;        // s
+
+    std::chrono::steady_clock::time_point last_pose_time;
+
+    bool check_feedback() {
+        if (!pose_initialized || !joint_state_initialized) return false;
+
+        const auto now = std::chrono::steady_clock::now();
+        double joint_age = std::chrono::duration<double>(now - last_joint_state_time).count();
+        double pose_age = std::chrono::duration<double>(now - last_pose_time).count();
+
+        if (joint_age < 0.0 || joint_age > JOINT_STATE_TIMEOUT) {
+            RCLCPP_WARN_THROTTLE(nh->get_logger(), *nh->get_clock(), 1000, "Joint state feedback timeout.");
+            return false;
+        }
+
+        if (pose_age < 0.0 || pose_age > POSE_TIMEOUT) {
+            RCLCPP_WARN_THROTTLE(nh->get_logger(), *nh->get_clock(), 1000, "EE pose feedback timeout.");
+            return false;
+        }
+
+        return true;
+    }
+
+    bool check_motion_safety() {
+        if (!joint_limits_initialized) return false;
+        if (!check_feedback()) return false;
+        if (!check_joint_limits()) return false;
+
+        return true;
+    }
+
+    // Trigger and latch a motion fault
+    void trigger_motion_fault(const std::string& reason) {
+        if (motion_fault) return;
+
+        executing = false;
+        settling = false;
+        action_pending = false;
+        within_tolerance = false;
+        motion_fault = true;
+
+        hold_pose_initialized = false;
+
+        RCLCPP_ERROR(nh->get_logger(), "Motion fault: %s", reason.c_str());
+
+        if (capture_hold_pose()) {
+            pub_command->publish(hold_pose);
+        }
+        else {
+            RCLCPP_ERROR(nh->get_logger(), "Cannot hold pose: feedback unavailable.");
+            RCLCPP_ERROR(nh->get_logger(), "External stop required; pose hold unavailable.");
+        }
+    }
+
+
+    // Check measured joint positions against safe limits
+    bool check_joint_limits() {
+        if (!joint_state_initialized || !joint_limits_initialized) return false;
+
+        for (size_t i = 0; i < NUM_JOINTS; ++i) {
+            double q = joint_positions(i);
+
+            if (!std::isfinite(q) || q < joint_safe_lower_limits(i) || q > joint_safe_upper_limits(i)) {
+                RCLCPP_WARN_THROTTLE(nh->get_logger(), *nh->get_clock(), 1000, "Joint limit warning: %s, q=%.4f rad, safe range=[%.4f, %.4f] rad", joint_names[i].c_str(), q, joint_safe_lower_limits(i), joint_safe_upper_limits(i));
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // Default robot description configuration
+
+
+    rclcpp::TimerBase::SharedPtr safety_timer;
+
+    //for protecting the joint never approach to the limitation angle
+    // KDL kinematics
+    KDL::Tree kdl_tree;
+    KDL::Chain kdl_chain;
+
+    std::unique_ptr<KDL::ChainFkSolverPos_recursive> fk_solver;
+    std::unique_ptr<KDL::ChainJntToJacSolver> jac_solver;
+
+    KDL::JntArray kdl_joint_positions;
+    KDL::Jacobian kdl_jacobian;
+
+    bool kinematics_initialized = false;
+
+    // Initialize KDL chain and kinematics solvers
+    void initialize_kinematics() {
+        std::string robot_description = nh->get_parameter("robot_description").as_string();
+        std::string root_name = nh->declare_parameter<std::string>("root_name", "lwr_base_link");
+        std::string tip_name = nh->declare_parameter<std::string>("tip_name", "lwr_7_link");
+
+        if (!kdl_parser::treeFromString(robot_description, kdl_tree)) {
+            throw std::runtime_error("Failed to construct KDL tree.");
+        }
+
+        if (!kdl_tree.getChain(root_name, tip_name, kdl_chain)) {
+            throw std::runtime_error("Failed to extract KDL chain.");
+        }
+
+        if (kdl_chain.getNrOfJoints() != NUM_JOINTS) {
+            throw std::runtime_error("Unexpected number of KDL joints.");
+        }
+
+        // Verify joint order
+        size_t joint_index = 0;
+
+        for (unsigned int i = 0; i < kdl_chain.getNrOfSegments(); ++i) {
+            const auto& joint = kdl_chain.getSegment(i).getJoint();
+
+            if (joint.getType() == KDL::Joint::None) continue;
+
+            if (joint.getName() != joint_names[joint_index]) {
+                throw std::runtime_error("KDL joint order mismatch: " + joint.getName());
+            }
+
+            RCLCPP_INFO(nh->get_logger(), "KDL joint %zu: %s", joint_index, joint.getName().c_str());
+            ++joint_index;
+        }
+
+        kdl_joint_positions.resize(NUM_JOINTS);
+        kdl_jacobian.resize(NUM_JOINTS);
+
+        fk_solver = std::make_unique<KDL::ChainFkSolverPos_recursive>(kdl_chain);
+        jac_solver = std::make_unique<KDL::ChainJntToJacSolver>(kdl_chain);
+
+        kinematics_initialized = true;
+
+        RCLCPP_INFO(nh->get_logger(), "KDL initialized. Root: %s, Tip: %s, Joints: %u, Segments: %u", root_name.c_str(), tip_name.c_str(), kdl_chain.getNrOfJoints(), kdl_chain.getNrOfSegments());
+    }
+
+    // Kinematics results
+    KDL::Frame kdl_ee_frame;
+    Eigen::Matrix<double, 6, 7> jacobian;
+
+    bool kinematics_valid = false;
+    bool fk_verified = false;
+    // Update forward kinematics and Jacobian
+    bool update_kinematics() {
+        kinematics_valid = false;
+
+        if (!kinematics_initialized || !joint_state_initialized) return false;
+
+        // Convert Eigen joint positions to KDL joint array
+        kdl_joint_positions.data = joint_positions;
+
+        // Forward kinematics
+        if (fk_solver->JntToCart(kdl_joint_positions, kdl_ee_frame) < 0) {
+            RCLCPP_ERROR(nh->get_logger(), "Forward kinematics failed.");
+            return false;
+        }
+
+        // Jacobian calculation
+        if (jac_solver->JntToJac(kdl_joint_positions, kdl_jacobian) < 0) {
+            RCLCPP_ERROR(nh->get_logger(), "Jacobian calculation failed.");
+            return false;
+        }
+
+        jacobian = kdl_jacobian.data;
+
+        if (!jacobian.allFinite()) return false;
+
+        kinematics_valid = true;
+        return true;
+    }
+
+    // Compare KDL forward kinematics with measured EE pose
+    void verify_forward_kinematics() {
+        if (fk_verified) return;
+        if (!kinematics_valid || !pose_initialized || !check_feedback()) return;
+
+        Eigen::Vector3d fk_position(kdl_ee_frame.p.x(), kdl_ee_frame.p.y(), kdl_ee_frame.p.z());
+        Eigen::Vector3d measured_position(ee_x, ee_y, ee_z);
+
+        double position_error = (fk_position - measured_position).norm();
+
+        double qx, qy, qz, qw;
+        kdl_ee_frame.M.GetQuaternion(qx, qy, qz, qw);
+
+        Eigen::Quaterniond q_fk(qw, qx, qy, qz);
+        Eigen::Quaterniond q_measured(rpy_to_rotation(ee_roll, ee_pitch, ee_yaw));
+
+        double orientation_error = q_fk.angularDistance(q_measured);
+
+        RCLCPP_INFO(nh->get_logger(), "FK error: position=%.6f m, orientation=%.6f rad", position_error, orientation_error);
+
+        fk_verified = true;
+    }
+
+    // SVD results
+    Eigen::Matrix<double, 6, 1> singular_values;
+
+    double sigma_min = 0.0;
+    double sigma_max = 0.0;
+    double condition_number = 0.0;
+
+    bool svd_valid = false;
+
+    // Singularity thresholds
+    static constexpr double SIGMA_WARNING = 0.1;
+    static constexpr double SIGMA_CRITICAL = 0.01;
+    static constexpr double SVD_EPSILON = 1e-8;
+
+    // Analyze Jacobian and calculate adaptive DLS pseudoinverse
+    bool analyze_jacobian() {
+        svd_valid = false;
+        dls_valid = false;
+
+        if (!kinematics_valid || !jacobian.allFinite()) return false;
+
+        Eigen::JacobiSVD<Eigen::Matrix<double, 6, 7>> svd(jacobian, Eigen::ComputeFullU | Eigen::ComputeFullV);
+
+        singular_values = svd.singularValues();
+
+        if (!singular_values.allFinite()) return false;
+
+        sigma_max = singular_values(0);
+        sigma_min = singular_values(5);
+
+        condition_number = (sigma_min > SVD_EPSILON) ? sigma_max / sigma_min : std::numeric_limits<double>::infinity();
+
+        svd_valid = true;
+
+        // Calculate adaptive damping
+        damping_lambda = calculate_adaptive_damping();
+
+        // Calculate damped inverse singular values
+        Eigen::Matrix<double, 6, 1> damped_singular_values;
+
+        for (size_t i = 0; i < 6; ++i) {
+            double sigma = singular_values(i);
+
+            damped_singular_values(i) = sigma / (sigma * sigma + damping_lambda * damping_lambda);
+        }
+
+        // Construct DLS pseudoinverse
+        jacobian_pinv = svd.matrixV().leftCols<6>() * damped_singular_values.asDiagonal() * svd.matrixU().transpose();
+
+        if (!jacobian_pinv.allFinite()) return false;
+
+        dls_valid = true;
+
+        return true;
+    }
+
+    // Monitor singularity risk and adaptive damping
+    void monitor_singularity() {
+        if (!svd_valid || !dls_valid) return;
+
+        if (sigma_min <= SIGMA_CRITICAL) {
+            RCLCPP_WARN_THROTTLE(nh->get_logger(), *nh->get_clock(), 2000, "Critical singularity: sigma_min=%.6f, lambda=%.4f", sigma_min, damping_lambda);
+        }
+        else if (sigma_min < SIGMA_WARNING) {
+            RCLCPP_WARN_THROTTLE(nh->get_logger(), *nh->get_clock(), 2000, "Near singularity: sigma_min=%.6f, lambda=%.4f", sigma_min, damping_lambda);
+        }
+        else {
+            RCLCPP_INFO_ONCE(nh->get_logger(), "DLS initialized: sigma_min=%.6f, lambda=%.4f", sigma_min, damping_lambda);
+        }
+    }
+
+    // Adaptive DLS parameters
+    static constexpr double LAMBDA_MIN = 0.01;
+    static constexpr double LAMBDA_MAX = 0.3;
+
+    double damping_lambda = LAMBDA_MIN;
+
+    Eigen::Matrix<double, 7, 6> jacobian_pinv;
+
+    bool dls_valid = false;
+
+    // Calculate adaptive damping coefficient
+    double calculate_adaptive_damping() const {
+        if (sigma_min >= SIGMA_WARNING) {
+            return LAMBDA_MIN;
+        }
+
+        double ratio = std::clamp(sigma_min / SIGMA_WARNING, 0.0, 1.0);
+
+        return LAMBDA_MIN + (LAMBDA_MAX - LAMBDA_MIN) * std::pow(1.0 - ratio, 2);
+    }
+
+    // Joint motion prediction results
+    Eigen::Matrix<double, 6, 1> cartesian_error;
+    Eigen::Matrix<double, 7, 1> predicted_joint_increment;
+    Eigen::Matrix<double, 7, 1> predicted_joint_positions;
+
+    bool prediction_valid = false;
+
+    // Calculate Cartesian pose error in the base frame
+    bool calculate_cartesian_error(const lwr_controllers::msg::PoseRPY& target_pose) {
+        if (!kinematics_valid) return false;
+
+        KDL::Vector target_position(target_pose.position.x, target_pose.position.y, target_pose.position.z);
+
+        KDL::Rotation target_rotation = KDL::Rotation::RPY(target_pose.orientation.roll, target_pose.orientation.pitch, target_pose.orientation.yaw);
+
+        KDL::Frame target_frame(target_rotation, target_position);
+
+        KDL::Twist pose_error = KDL::diff(kdl_ee_frame, target_frame);
+
+        for (size_t i = 0; i < 3; ++i) {
+            cartesian_error(i) = pose_error.vel(i);
+            cartesian_error(i + 3) = pose_error.rot(i);
+        }
+
+        return cartesian_error.allFinite();
+    }
+
+    // Predict joint motion using adaptive DLS
+    bool predict_joint_motion(const lwr_controllers::msg::PoseRPY& target_pose) {
+        prediction_valid = false;
+
+        if (!kinematics_valid || !dls_valid || !joint_state_initialized) return false;
+        if (!check_feedback()) return false;
+        if (!calculate_cartesian_error(target_pose)) return false;
+
+        // Predict joint displacement
+        predicted_joint_increment = jacobian_pinv * cartesian_error;
+
+        // Predict joint positions
+        predicted_joint_positions = joint_positions + predicted_joint_increment;
+
+        if (!predicted_joint_increment.allFinite() || !predicted_joint_positions.allFinite()) return false;
+
+        prediction_valid = true;
+
+        return true;
+    }
+
+    // Check predicted joint positions against safe limits
+    bool check_predicted_joint_limits() {
+        if (!prediction_valid || !joint_limits_initialized) return false;
+
+        for (size_t i = 0; i < NUM_JOINTS; ++i) {
+            double q_pred = predicted_joint_positions(i);
+
+            if (!std::isfinite(q_pred) || q_pred < joint_safe_lower_limits(i) || q_pred > joint_safe_upper_limits(i)) {
+                RCLCPP_ERROR(nh->get_logger(), "Predicted joint limit violation: %s, actual=%.4f rad, predicted=%.4f rad, safe range=[%.4f, %.4f] rad", joint_names[i].c_str(), joint_positions(i), q_pred, joint_safe_lower_limits(i), joint_safe_upper_limits(i));
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // Evaluate the safety of a candidate Cartesian command
+    bool check_predictive_safety(const lwr_controllers::msg::PoseRPY& target_pose) {
+        if (!check_motion_safety()) return false;
+        if (!kinematics_valid || !svd_valid || !dls_valid) return false;
+
+        if (sigma_min <= SIGMA_CRITICAL) {
+            RCLCPP_ERROR(nh->get_logger(), "Predictive safety failed: critical singularity.");
+            return false;
+        }
+
+        if (!predict_joint_motion(target_pose)) {
+            RCLCPP_ERROR(nh->get_logger(), "Joint motion prediction failed.");
+            return false;
+        }
+
+        if (!check_predicted_joint_limits()) return false;
+
+        return true;
+    }
+
+
+    // Pre-motion validation: local IK continuation along the entire Cartesian path.
+    static constexpr double PREFLIGHT_SIGMA_MIN = 0.05;
+    static constexpr double PREFLIGHT_EXTRA_MARGIN = 0.0872664626; // 5 deg
+    static constexpr double PREFLIGHT_LINEAR_STEP = 0.005; // m, path spacing
+    static constexpr double PREFLIGHT_ANGULAR_STEP = 0.02; // rad, path spacing
+    static constexpr double IK_POSITION_TOL = 0.0001; // m
+    static constexpr double IK_ROTATION_TOL = 0.001; // rad
+    static constexpr double IK_MAX_INCREMENT = 0.03; // rad per iteration
+    static constexpr int IK_MAX_ITERATIONS = 80;
+    static constexpr double PREFLIGHT_MAX_TIME = 0.10; // steady-clock seconds
+    static constexpr double PREFLIGHT_MAX_START_SPEED = 0.01; // rad/s
+    using JointVector = Eigen::Matrix<double, 7, 1>;
+    using SteadyClock = std::chrono::steady_clock;
+    JointVector validated_start_joints = JointVector::Zero();
+    SteadyClock::time_point validated_at;
+
+    // Shared path geometry: linear translation and quaternion SLERP.
+    KDL::Frame trajectory_frame(double s) const {
+        Eigen::Quaterniond q = q_start.slerp(s, q_target).normalized();
+        return KDL::Frame(KDL::Rotation::Quaternion(q.x(), q.y(), q.z(), q.w()),
+            KDL::Vector(xs + (xt - xs) * s, ys + (yt - ys) * s, zs + (zt - zs) * s));
+    }
+
+    bool check_preflight_joints(const JointVector& q, std::string& reason) const {
+        if (!q.allFinite()) { reason = "Non-finite virtual joint state"; return false; }
+        for (size_t i = 0; i < NUM_JOINTS; ++i) {
+            if (q(i) < joint_safe_lower_limits(i) + PREFLIGHT_EXTRA_MARGIN ||
+                q(i) > joint_safe_upper_limits(i) - PREFLIGHT_EXTRA_MARGIN) {
+                reason = "Predicted joint margin: " + joint_names[i] + " q=" + std::to_string(q(i));
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // Solve one waypoint using the preceding virtual joint solution as seed.
+    // Never modify measured feedback, live Jacobian or command_msg.
+    bool solve_local_ik(const KDL::Frame& target, JointVector& q, double& min_sigma,
+                        std::string& reason, const SteadyClock::time_point& deadline) {
+        KDL::JntArray q_kdl(NUM_JOINTS);
+        KDL::Jacobian J(NUM_JOINTS);
+        KDL::Frame current;
+        for (int iter = 0; iter <= IK_MAX_ITERATIONS; ++iter) {
+            if (SteadyClock::now() >= deadline) { reason = "Preflight computation timeout"; return false; }
+            if (!check_preflight_joints(q, reason)) return false;
+            q_kdl.data = q;
+            if (fk_solver->JntToCart(q_kdl, current) < 0 || jac_solver->JntToJac(q_kdl, J) < 0 || !J.data.allFinite()) {
+                reason = "Virtual FK/Jacobian failed"; return false;
+            }
+            Eigen::Matrix<double, 6, 7> J_fixed = J.data;
+            Eigen::JacobiSVD<Eigen::Matrix<double, 6, 7>> svd(J_fixed, Eigen::ComputeFullU | Eigen::ComputeFullV);
+            const auto sigma = svd.singularValues();
+            if (!sigma.allFinite()) { reason = "Invalid virtual SVD"; return false; }
+            min_sigma = std::min(min_sigma, sigma(5));
+            if (sigma(5) <= PREFLIGHT_SIGMA_MIN) {
+                reason = "Predicted singularity: sigma_min=" + std::to_string(sigma(5)); return false;
+            }
+            KDL::Twist error = KDL::diff(current, target);
+            Eigen::Matrix<double, 6, 1> e;
+            for (int i = 0; i < 3; ++i) { e(i) = error.vel(i); e(i + 3) = error.rot(i); }
+            if (!e.allFinite()) { reason = "Invalid virtual pose error"; return false; }
+            if (e.head<3>().norm() <= IK_POSITION_TOL && e.tail<3>().norm() <= IK_ROTATION_TOL) return true;
+            if (iter == IK_MAX_ITERATIONS) break;
+            double ratio = std::clamp(sigma(5) / SIGMA_WARNING, 0.0, 1.0);
+            double lambda = LAMBDA_MIN + (LAMBDA_MAX - LAMBDA_MIN) * (1.0 - ratio) * (1.0 - ratio);
+            Eigen::Matrix<double, 6, 1> weights;
+            for (int i = 0; i < 6; ++i) weights(i) = sigma(i) / (sigma(i) * sigma(i) + lambda * lambda);
+            JointVector dq = svd.matrixV().leftCols<6>() * weights.asDiagonal() * svd.matrixU().transpose() * e;
+            if (!dq.allFinite() || dq.norm() < 1e-10) { reason = "Virtual IK stalled"; return false; }
+            double max_dq = dq.cwiseAbs().maxCoeff();
+            if (max_dq > IK_MAX_INCREMENT) dq *= IK_MAX_INCREMENT / max_dq;
+            q += dq;
+        }
+        reason = "Virtual IK did not converge";
+        return false;
+    }
+
+    // Reject the whole action before publishing any new trajectory point.
+    bool validate_trajectory() {
+        if (!check_motion_safety() || !kinematics_valid || !dls_valid || !std::isfinite(T) || T <= 0.0 ||
+            !q_start.coeffs().allFinite() || !q_target.coeffs().allFinite() ||
+            joint_velocities.cwiseAbs().maxCoeff() > PREFLIGHT_MAX_START_SPEED) {
+            RCLCPP_WARN(nh->get_logger(), "Action rejected: invalid or moving initial state.");
+            return false;
+        }
+        const auto start = SteadyClock::now();
+        const auto deadline = start + std::chrono::milliseconds(static_cast<int>(PREFLIGHT_MAX_TIME * 1000));
+        const JointVector initial_q = joint_positions;
+        JointVector q = initial_q;
+        double distance = Eigen::Vector3d(xt - xs, yt - ys, zt - zs).norm();
+        double angle = q_start.angularDistance(q_target);
+        if (!std::isfinite(distance) || !std::isfinite(angle) || distance > MAX_LINEAR_STEP + 1e-9 || angle > MAX_ANGULAR_STEP + 1e-9) {
+            RCLCPP_WARN(nh->get_logger(), "Action rejected: invalid path size."); return false;
+        }
+        int samples = std::max({1, static_cast<int>(std::ceil(distance / PREFLIGHT_LINEAR_STEP)), static_cast<int>(std::ceil(angle / PREFLIGHT_ANGULAR_STEP))});
+        double min_sigma = std::numeric_limits<double>::infinity();
+        std::string reason;
+        for (int i = 0; i <= samples; ++i) {
+            double s = static_cast<double>(i) / samples;
+            if (!solve_local_ik(trajectory_frame(s), q, min_sigma, reason, deadline)) {
+                RCLCPP_WARN(nh->get_logger(), "Action rejected at waypoint %d/%d (%.1f%%): %s", i, samples, 100.0 * s, reason.c_str());
+                return false;
+            }
+        }
+        if (!check_feedback() || SteadyClock::now() >= deadline) {
+            RCLCPP_WARN(nh->get_logger(), "Action rejected: preflight expired or feedback stale."); return false;
+        }
+        validated_start_joints = initial_q;
+        validated_at = SteadyClock::now();
+        RCLCPP_INFO(nh->get_logger(), "Trajectory preflight passed: %d waypoints, minimum sigma=%.6f, elapsed=%.3f s", samples + 1, min_sigma, std::chrono::duration<double>(validated_at - start).count());
+        return true;
+    }
+
+    // Fault pose hold
+    lwr_controllers::msg::PoseRPY hold_pose;
+    bool hold_pose_initialized = false;
+
+    // Capture the current EE pose for fault holding
+    bool capture_hold_pose() {
+        if (!pose_initialized || !check_feedback()) return false;
+
+        hold_pose.id = 0;
+
+        hold_pose.position.x = ee_x;
+        hold_pose.position.y = ee_y;
+        hold_pose.position.z = ee_z;
+
+        hold_pose.orientation.roll = ee_roll;
+        hold_pose.orientation.pitch = ee_pitch;
+        hold_pose.orientation.yaw = ee_yaw;
+
+        hold_pose_initialized = true;
+
+        RCLCPP_WARN(nh->get_logger(), "Current EE pose latched for holding.");
+
+        return true;
+    }
+
+public:
+    rclcpp::Node::SharedPtr node() { return nh; }
+
+    SmoothTrajNode() {
+
+        load_joint_limits();
+        initialize_kinematics();
+
+        sub_pose = nh->create_subscription<lwr_controllers::msg::PoseRPYStamped>("/cartesian_position/pose/end_effector", 10, std::bind(&SmoothTrajNode::callback_pose, this, std::placeholders::_1));
+        sub_action = nh->create_subscription<geometry_msgs::msg::Twist>(
+            "/ee_action", 1, std::bind(&SmoothTrajNode::callback_action, this, std::placeholders::_1));
+
+        pub_command = nh->create_publisher<lwr_controllers::msg::PoseRPY>("/lwr/one_task_inverse_kinematics/command", 10);
+        
+        sub_target_pose = nh->create_subscription<lwr_controllers::msg::PoseRPY>("/ee_target_pose",1,std::bind(&SmoothTrajNode::callback_target_pose, this, std::placeholders::_1));
+        
+        sub_joint_states = nh->create_subscription<sensor_msgs::msg::JointState>("/lwr/joint_states", rclcpp::SensorDataQoS(), std::bind(&SmoothTrajNode::callback_joint_states, this, std::placeholders::_1));
+
+        RCLCPP_INFO(nh->get_logger(), "[smooth_traj_node] Ready. Waiting for first pose...");
+
+        safety_timer = nh->create_wall_timer(std::chrono::milliseconds(20), std::bind(&SmoothTrajNode::callback_safety, this));
+
+    }
+
+    // Periodic safety watchdog
+    void callback_safety() {
+        if (motion_fault) {
+            if (hold_pose_initialized && check_feedback()) {
+                pub_command->publish(hold_pose);
+            }
+            else {
+                hold_pose_initialized = false;
+                RCLCPP_ERROR_THROTTLE(nh->get_logger(), *nh->get_clock(), 2000, "External stop required; pose hold unavailable.");
+            }
+            return;
+        }
+
+        if (!executing && !settling && !action_pending) return;
+
+        if (!check_motion_safety()) {
+            if (action_pending && !executing && !settling) {
+                action_pending = false;
+                RCLCPP_WARN(nh->get_logger(), "Action rejected: safety state changed before execution.");
+            } else {
+                trigger_motion_fault("Safety watchdog triggered.");
+            }
+        }
+    }
+
+
+    // ── action callback ───────────────────────────────────────────────────────
+    void callback_action(const geometry_msgs::msg::Twist::ConstSharedPtr  msg) {
+        if (!can_accept_action()) return;
+        if (!std::isfinite(msg->linear.x) || !std::isfinite(msg->linear.y) || !std::isfinite(msg->linear.z) ||
+            !std::isfinite(msg->angular.x) || !std::isfinite(msg->angular.y) || !std::isfinite(msg->angular.z)) {
+            RCLCPP_WARN(nh->get_logger(), "Action rejected: non-finite input.");
+            return;
+        }
+
+        // ── All 6-DoF deltas are expressed in the EE's local frame ────────────
+        //
+        // Both the linear displacement and the angular rotation are given in
+        // the end-effector's own coordinate frame, NOT the world frame.
+        //
+        // Linear: rotate the local displacement into world coordinates first.
+        //   p_world_delta = R_current * [dx, dy, dz]ᵀ
+        //
+        // Angular: post-multiply the orientation (delta applied in EE frame).
+        //   R_new = R_current * R_delta
+        //
+        // ZYX convention (KDL GetRPY / Rotation::RPY):  R = Rz * Ry * Rx
+
+        xs  = ee_x;
+        ys  = ee_y;
+        zs  = ee_z;
+
+        // Current EE rotation matrix (ZYX: R = Rz * Ry * Rx)
+        capture_start_pose();
+
+        Eigen::Matrix3d R_cur = q_start.toRotationMatrix();
+
+        q_start = Eigen::Quaterniond(R_cur).normalized();
+
+        // ── Safety clamping ───────────────────────────────────────────────────
+        // Linear: preserve direction, clamp magnitude to MAX_LINEAR_STEP
+        Eigen::Vector3d dp_local(msg->linear.x, msg->linear.y, msg->linear.z);
+        {
+            double lin_norm = dp_local.norm();
+            if (lin_norm > MAX_LINEAR_STEP) {
+                dp_local *= MAX_LINEAR_STEP / lin_norm;
+                RCLCPP_WARN(nh->get_logger(), "[smooth_traj_node] Linear step clamped: "
+                         "%.4f m -> %.4f m (MAX_LINEAR_STEP)", lin_norm, MAX_LINEAR_STEP);
+            }
+        }
+
+        // Angular: preserve direction, clamp magnitude to MAX_ANGULAR_STEP
+        Eigen::Vector3d da(msg->angular.x, msg->angular.y, msg->angular.z);
+        {
+            double ang_norm = da.norm();
+            if (ang_norm > MAX_ANGULAR_STEP) {
+                da *= MAX_ANGULAR_STEP / ang_norm;
+                RCLCPP_WARN(nh->get_logger(), "[smooth_traj_node] Angular step clamped: "
+                         "%.4f rad -> %.4f rad (MAX_ANGULAR_STEP)", ang_norm, MAX_ANGULAR_STEP);
+            }
+        }
+
+        // ── Position target: map local displacement to world frame ────────────
+        Eigen::Vector3d dp_world = R_cur * dp_local;
+        xt = xs + dp_world(0);
+        yt = ys + dp_world(1);
+        zt = zs + dp_world(2);
+
+        // ── Orientation target: compose rotations in EE frame ─────────────────
+        Eigen::Matrix3d R_delta = rpy_to_rotation(da(0), da(1), da(2));
+
+        Eigen::Matrix3d R_new = R_cur * R_delta;
+
+        // Extract ZYX Euler angles — must match KDL::Rotation::GetRPY()
+        // (kept only for the log line below; interpolation uses q_start/q_target)
+        yt_ = std::atan2( R_new(1,0),  R_new(0,0));
+        pt  = std::atan2(-R_new(2,0),  std::sqrt(R_new(2,1)*R_new(2,1)
+                                                + R_new(2,2)*R_new(2,2)));
+        rt  = std::atan2( R_new(2,1),  R_new(2,2));
+
+        q_target = Eigen::Quaterniond(R_new).normalized();
+        // Take the shorter arc: q and -q represent the same rotation, but
+        // slerp between them is not equivalent — pick whichever target sign
+        // is nearest q_start so we never spin the "long way around".
+        if (q_start.dot(q_target) < 0.0) {
+            q_target.coeffs() *= -1.0;
+        }
+
+        T = calculate_duration();
+        if (!validate_trajectory()) return;
+        action_pending = true;
+
+        RCLCPP_INFO(nh->get_logger(), "Calculated trajectory duration: %.3f s", T);
+
+        RCLCPP_INFO(nh->get_logger(), "[smooth_traj_node] New action received (after clamping):");
+        RCLCPP_INFO(nh->get_logger(), "  delta  : dx=%.4f  dy=%.4f  dz=%.4f  "
+                 "droll=%.4f  dpitch=%.4f  dyaw=%.4f",
+                 dp_local(0), dp_local(1), dp_local(2),
+                 da(0), da(1), da(2));
+        RCLCPP_INFO(nh->get_logger(), "  target : x=%.4f  y=%.4f  z=%.4f  "
+                 "roll=%.4f  pitch=%.4f  yaw=%.4f",
+                 xt, yt, zt, rt, pt, yt_);
+    }
+
+    void callback_target_pose(const lwr_controllers::msg::PoseRPY::ConstSharedPtr msg) {
+        if (!can_accept_action()) return;
+
+        if (msg->id != 0) {
+            RCLCPP_WARN(nh->get_logger(), "Only full pose commands (id=0) are supported.");
+            return;
+        }
+
+        // Capture current EE pose
+        capture_start_pose();
+
+        // Read absolute target position
+        xt = msg->position.x;
+        yt = msg->position.y;
+        zt = msg->position.z;
+
+        // Read absolute target orientation
+        rt = msg->orientation.roll;
+        pt = msg->orientation.pitch;
+        yt_ = msg->orientation.yaw;
+
+        // Validate target pose
+        if (!std::isfinite(xt) || !std::isfinite(yt) || !std::isfinite(zt) ||
+            !std::isfinite(rt) || !std::isfinite(pt) || !std::isfinite(yt_)) {
+            RCLCPP_WARN(nh->get_logger(), "Invalid target pose.");
+            return;
+        }
+
+        // Convert target orientation to quaternion
+        q_target = Eigen::Quaterniond(rpy_to_rotation(rt, pt, yt_)).normalized();
+
+        // Check translation and rotation distance
+        double linear_distance = Eigen::Vector3d(xt - xs, yt - ys, zt - zs).norm();
+        double angular_distance = q_start.angularDistance(q_target);
+
+        if (linear_distance > MAX_LINEAR_STEP || angular_distance > MAX_ANGULAR_STEP) {
+            RCLCPP_WARN(nh->get_logger(), "Target exceeds step limits: %.4f m, %.4f rad.", linear_distance, angular_distance);
+            return;
+        }
+
+        // Select shortest rotation arc
+        if (q_start.dot(q_target) < 0.0) {
+            q_target.coeffs() *= -1.0;
+        }
+
+        T = calculate_duration();
+        if (!validate_trajectory()) return;
+        action_pending = true;
+
+        RCLCPP_INFO(nh->get_logger(), "Calculated trajectory duration: %.3f s", T);
+
+        RCLCPP_INFO(nh->get_logger(), "Absolute target received: x=%.4f, y=%.4f, z=%.4f, roll=%.4f, pitch=%.4f, yaw=%.4f", xt, yt, zt, rt, pt, yt_);
+    }
+
+    // Joint state callback
+    void callback_joint_states(const sensor_msgs::msg::JointState::ConstSharedPtr msg) {
+        if (msg->name.size() != msg->position.size() || msg->name.size() != msg->velocity.size()) {
+            joint_state_initialized = false;
+            RCLCPP_WARN_THROTTLE(nh->get_logger(), *nh->get_clock(), 1000, "Invalid joint state message.");
+            return;
+        }
+
+        // Map joint names to message indices
+        std::map<std::string, size_t> index;
+        for (size_t i = 0; i < msg->name.size(); ++i) {
+            index[msg->name[i]] = i;
+        }
+
+        Eigen::Matrix<double, 7, 1> positions, velocities;
+
+        // Reorder joint states according to the expected joint order
+        for (size_t i = 0; i < NUM_JOINTS; ++i) {
+            auto it = index.find(joint_names[i]);
+
+            if (it == index.end()) {
+                joint_state_initialized = false;
+                RCLCPP_WARN_THROTTLE(nh->get_logger(), *nh->get_clock(), 1000, "Missing joint: %s", joint_names[i].c_str());
+                return;
+            }
+
+            positions(i) = msg->position[it->second];
+            velocities(i) = msg->velocity[it->second];
+        }
+
+        if (!positions.allFinite() || !velocities.allFinite()) {
+            joint_state_initialized = false;
+            RCLCPP_WARN(nh->get_logger(), "Non-finite joint state received.");
+            return;
+        }
+
+        joint_positions = positions;
+        joint_velocities = velocities;
+        last_joint_state_time = std::chrono::steady_clock::now();
+
+        if (!joint_state_initialized) {
+            joint_state_initialized = true;
+            RCLCPP_INFO(nh->get_logger(), "Joint states initialized successfully.");
+        }
+
+        // Update kinematics using the latest joint measurements
+        svd_valid = false;
+        dls_valid = false;
+
+        if (update_kinematics()) {
+            verify_forward_kinematics();
+
+            if (analyze_jacobian()) {
+                monitor_singularity();
+            }
+        }
+
+    }
+
+
+    // ── pose callback (runs at whatever rate /cartesian_position/pose/end_effector
+    //    publishes, measured ~200 Hz — trajectory timing does not depend on this) ──
+    void callback_pose(const lwr_controllers::msg::PoseRPYStamped::ConstSharedPtr  pose_msg) {
+
+        // Update current EE state
+        ee_x = pose_msg->pose.position.x;
+        ee_y = pose_msg->pose.position.y;
+        ee_z = pose_msg->pose.position.z;
+        ee_roll = pose_msg->pose.orientation.roll;
+        ee_pitch = pose_msg->pose.orientation.pitch;
+        ee_yaw = pose_msg->pose.orientation.yaw;
+
+        if (!std::isfinite(ee_x) || !std::isfinite(ee_y) || !std::isfinite(ee_z) ||
+            !std::isfinite(ee_roll) || !std::isfinite(ee_pitch) || !std::isfinite(ee_yaw)) {
+            pose_initialized = false;
+            if (executing || settling || action_pending) trigger_motion_fault("Invalid EE feedback.");
+            return;
+        }
+        last_pose_time = std::chrono::steady_clock::now();
+
+        // ── initialise command_msg once with the robot's starting pose ────────
+        if (!pose_initialized) {
+            command_msg.id                = 0;   // 0 = full pose (pos + orient)
+            command_msg.position.x        = ee_x;
+            command_msg.position.y        = ee_y;
+            command_msg.position.z        = ee_z;
+            command_msg.orientation.roll  = ee_roll;
+            command_msg.orientation.pitch = ee_pitch;
+            command_msg.orientation.yaw   = ee_yaw;
+            pose_initialized = true;
+            RCLCPP_INFO(nh->get_logger(), "[smooth_traj_node] Pose initialised. "
+                     "Waiting for /ee_action ...");
+        }
+
+        if (motion_fault) return;
+
+        if (executing || settling || action_pending) {
+            if (!check_motion_safety()) {
+                if (action_pending && !executing && !settling) {
+                    action_pending = false;
+                    RCLCPP_WARN(nh->get_logger(), "Action rejected: safety state changed before execution.");
+                } else {
+                    trigger_motion_fault("Motion safety check failed.");
+                }
+                return;
+            }
+        }
+
+        // ── start executing when a new action has been latched ────────────────
+        if (action_pending) {
+            if (std::chrono::duration<double>(SteadyClock::now() - validated_at).count() > 0.2 ||
+                (joint_positions - validated_start_joints).cwiseAbs().maxCoeff() > 0.002 ||
+                joint_velocities.cwiseAbs().maxCoeff() > PREFLIGHT_MAX_START_SPEED ||
+                Eigen::Vector3d(ee_x - xs, ee_y - ys, ee_z - zs).norm() > 0.001 ||
+                Eigen::Quaterniond(rpy_to_rotation(ee_roll, ee_pitch, ee_yaw)).angularDistance(q_start) > 0.01) {
+                action_pending = false;
+                RCLCPP_WARN(nh->get_logger(), "Action rejected: initial state changed after preflight.");
+                return;
+            }
+            action_pending  = false;
+            executing       = true;
+            step_start_time = nh->now();
+            RCLCPP_INFO(nh->get_logger(), "[smooth_traj_node] Executing step (T=%.2f s) ...", T);
+        }
+
+        // ── interpolate and publish ───────────────────────────────────────────
+        // Timing is driven by elapsed wall-clock time, not by counting pose
+        // callbacks — the previous per-callback counter silently assumed the
+        // pose topic publishes at exactly SubSteps (100 Hz); it actually runs
+        // at ~200 Hz here, so T no longer mapped to any predictable real
+        // duration. This also removes the old in-callback rclcpp::Rate::sleep(),
+        // which blocked the subscriber callback itself and caused the queue
+        // to back up/drop messages under rate mismatch.
+        if (executing) {
+            double elapsed = (nh->now() - step_start_time).seconds();
+            double Rho      = elapsed / T;
+            bool   finished  = Rho >= 1.0;
+            Rho = std::min(std::max(Rho, 0.0), 1.0);
+
+            // Same 5th-order polynomial timing law as smooth_traj.h, now
+            // parameterised directly by time fraction Rho instead of a step
+            // count, and shared by both position and the orientation slerp.
+            double Sigma = 10.0*std::pow(Rho,3) - 15.0*std::pow(Rho,4) + 6.0*std::pow(Rho,5);
+
+            KDL::Frame frame = trajectory_frame(Sigma);
+            lwr_controllers::msg::PoseRPY candidate;
+            candidate.id = 0;
+            candidate.position.x = frame.p.x();
+            candidate.position.y = frame.p.y();
+            candidate.position.z = frame.p.z();
+            double roll, pitch, yaw;
+            frame.M.GetRPY(roll, pitch, yaw);
+            candidate.orientation.roll = roll;
+            candidate.orientation.pitch = pitch;
+            candidate.orientation.yaw = yaw;
+
+            if (!check_predictive_safety(candidate)) {
+                trigger_motion_fault("Predictive safety check failed during execution.");
+                return;
+            }
+            command_msg = candidate;
+            pub_command->publish(command_msg);
+
+            if (finished) {
+            executing = false;
+            settling = true;
+            within_tolerance = false;
+            settling_start_time = nh->now();
+
+            RCLCPP_INFO(nh->get_logger(), "Interpolation completed. Waiting for convergence...");
+        }
+        }
+        else if (settling) {
+            double settling_elapsed = (nh->now() - settling_start_time).seconds();
+
+            if (is_target_reached()) {
+                if (!within_tolerance) {
+                    within_tolerance = true;
+                    tolerance_start_time = nh->now();
+                }
+
+                if ((nh->now() - tolerance_start_time).seconds() >= SETTLING_DURATION) {
+                    settling = false;
+                    within_tolerance = false;
+
+                    RCLCPP_INFO(nh->get_logger(), "Target reached. Position error: %.6f m, orientation error: %.6f rad", calculate_position_error(), calculate_orientation_error());
+                }
+            } else {
+                within_tolerance = false;
+            }
+
+            if (settling && settling_elapsed >= SETTLING_TIMEOUT) {
+                RCLCPP_ERROR(nh->get_logger(), "Motion timeout. Position error: %.6f m, orientation error: %.6f rad", calculate_position_error(), calculate_orientation_error());
+                trigger_motion_fault("Target convergence timeout.");
+                return;
+            }
+
+            if (settling) {
+                if (!check_predictive_safety(command_msg)) {
+                    trigger_motion_fault("Predictive safety check failed during settling.");
+                    return;
+                }
+                pub_command->publish(command_msg);
+            }
+        }
+        // Idle: do not publish a new command. The controller retains its last target.
+    }
+};
+
+int main(int argc, char **argv) {
+    std::vector<std::string> args(argv, argv + argc);
+
+    // Load default configuration if no parameter file is specified
+    if (std::find(args.begin(), args.end(), "--params-file") == args.end()) {
+        args.insert(args.end(), {"--ros-args", "--params-file", "/home/tingyu/tissue_retraction_ws/src/kuka-lwr-ros2/gripper_trajectory/config/robot_description.yaml"});
+    }
+
+    std::vector<const char*> ros_args;
+    for (const auto& arg : args) {
+        ros_args.push_back(arg.c_str());
+    }
+
+    rclcpp::init(static_cast<int>(ros_args.size()), ros_args.data());
+
+    SmoothTrajNode node;
+    rclcpp::spin(node.node());
+    rclcpp::shutdown();
+    return 0;
+}
