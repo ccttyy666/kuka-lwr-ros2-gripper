@@ -13,9 +13,10 @@
  * Subscribes to /ee_action (geometry_msgs/Twist) for a relative 6-DoF delta:
  *   linear.x/y/z  -> dx, dy, dz  [metres]
  *   angular.x/y/z -> droll, dpitch, dyaw  [radians]
+ *   All increments use Base axes; rotation is centered at the TCP.
  *
  * On receipt, executes one smooth (5th-order polynomial) step from the
- * current EE pose to (current + delta), then holds the target pose and
+ * current TCP pose to the target TCP pose, then holds the target pose and
  * waits for the next action.
  *
  * Topic in  : /ee_action            (geometry_msgs/Twist)
@@ -60,7 +61,7 @@
 #include <Eigen/SVD>
 #include <limits>
 #include <vector>
-
+#include "std_msgs/msg/header.hpp"
 
 
 using namespace std;
@@ -81,7 +82,93 @@ private:
             * Eigen::AngleAxisd(roll, Eigen::Vector3d::UnitX())).toRotationMatrix();
     }
 
+
+    // Flange -> Gripper TCP translation [m]
+    const Eigen::Vector3d p_FG{
+        -0.009121515,
+        0.408611158,  //maybe this number is negative
+        -0.093006116 //0.093
+    };
+
+    // Flange -> Gripper TCP orientation
+    const Eigen::Matrix3d R_FG =
+        (Eigen::Matrix3d() <<
+            0.0, -1.0,  0.0,
+            0.0,  0.0, -1.0,
+            1.0,  0.0,  0.0
+        ).finished();
+
+    Eigen::Isometry3d get_flange_to_tcp() const
+    {
+        Eigen::Isometry3d T =
+            Eigen::Isometry3d::Identity();
+
+        T.linear() = R_FG;
+        T.translation() = p_FG;
+
+        return T;
+    }
+
+    Eigen::Isometry3d get_current_flange_pose()
+    {
+        Eigen::Isometry3d T_BF =
+            Eigen::Isometry3d::Identity();
+
+        T_BF.linear() =
+            rpy_to_rotation(ee_roll, ee_pitch, ee_yaw);
+
+        T_BF.translation() =
+            Eigen::Vector3d(ee_x, ee_y, ee_z);
+
+        return T_BF;
+    }
+
+    Eigen::Isometry3d get_current_tcp_pose()
+    {
+        return get_current_flange_pose()
+            * get_flange_to_tcp();
+    }
+
+    void publish_tooltip_pose(
+        const std_msgs::msg::Header& header)
+    {
+        Eigen::Isometry3d T_BG =
+            get_current_tcp_pose();
+
+        lwr_controllers::msg::PoseRPYStamped msg;
+
+        msg.header = header;
+
+        msg.pose.id = 0;
+
+        // TCP position in Base Frame
+        msg.pose.position.x = T_BG.translation().x();
+        msg.pose.position.y = T_BG.translation().y();
+        msg.pose.position.z = T_BG.translation().z();
+
+        // TCP orientation in Base Frame
+        Eigen::Quaterniond q(T_BG.linear());
+        q.normalize();
+
+        KDL::Rotation R = KDL::Rotation::Quaternion(
+            q.x(),
+            q.y(),
+            q.z(),
+            q.w()
+        );
+
+        R.GetRPY(
+            msg.pose.orientation.roll,
+            msg.pose.orientation.pitch,
+            msg.pose.orientation.yaw
+        );
+
+        pub_tooltip->publish(msg);
+    }
+
     rclcpp::Publisher<lwr_controllers::msg::PoseRPY>::SharedPtr pub_command; // pose command to controller
+    rclcpp::Publisher<lwr_controllers::msg::PoseRPYStamped>::SharedPtr pub_tooltip;
+
 
     lwr_controllers::msg::PoseRPY command_msg;
 
@@ -129,6 +216,8 @@ private:
     // Trajectory parameters
     double T = 1.0;
 
+    static constexpr double TIME_SCALE = 2.0; //this para enlongs the traj during time 
+
     static constexpr double MIN_DURATION = 0.5;       // s
     static constexpr double MAX_LINEAR_SPEED = 0.05;  // m/s
     static constexpr double MAX_ANGULAR_SPEED = 0.3;  // rad/s
@@ -139,41 +228,106 @@ private:
     // Edit these two values to change the per-step safety thresholds.
     // The incoming /ee_action is silently clamped to these magnitudes;
     // direction is preserved.
-    static constexpr double MAX_LINEAR_STEP  = 0.25;  // [m]   max translation magnitude per step
-    static constexpr double MAX_ANGULAR_STEP = 2;  // [rad] max rotation magnitude per step
+    static constexpr double MAX_LINEAR_STEP  = 0.3;  // [m]   max translation magnitude per step
+    static constexpr double MAX_ANGULAR_STEP = 0.3;  // [rad] max rotation magnitude per step
     // static constexpr double MAX_LINEAR_STEP  = 0.05;  // [m]   max translation magnitude per step
     // static constexpr double MAX_ANGULAR_STEP = 0.10;  // [rad] max rotation magnitude per step
 
-    void capture_start_pose() {
-        xs = ee_x;
-        ys = ee_y;
-        zs = ee_z;
+    void capture_start_pose()
+    {
+        Eigen::Isometry3d T_BG =
+            get_current_tcp_pose();
 
-        q_start = Eigen::Quaterniond(rpy_to_rotation(ee_roll, ee_pitch, ee_yaw)).normalized();
+        xs = T_BG.translation().x();
+        ys = T_BG.translation().y();
+        zs = T_BG.translation().z();
+
+        q_start = Eigen::Quaterniond(
+            T_BG.linear()
+        ).normalized();
     }
 
-    double calculate_duration() {
-        double linear_distance = Eigen::Vector3d(xt - xs, yt - ys, zt - zs).norm();
-        double angular_distance = q_start.angularDistance(q_target);
+    double calculate_duration()
+    {
+        double linear_distance =
+            Eigen::Vector3d(
+                xt - xs,
+                yt - ys,
+                zt - zs
+            ).norm();
+
+        double angular_distance =
+            q_start.angularDistance(q_target);
+
+        double tool_length = p_FG.norm();
 
         constexpr double V_FACTOR = 1.875;
-        constexpr double A_FACTOR = 10.0 / 1.7320508075688772;
+        constexpr double A_FACTOR =
+            10.0 / 1.7320508075688772;
 
-        double t_linear_vel = V_FACTOR * linear_distance / MAX_LINEAR_SPEED;
-        double t_linear_acc = std::sqrt(A_FACTOR * linear_distance / MAX_LINEAR_ACC);
-        double t_angular_vel = V_FACTOR * angular_distance / MAX_ANGULAR_SPEED;
-        double t_angular_acc = std::sqrt(A_FACTOR * angular_distance / MAX_ANGULAR_ACC);
+        // Conservative flange path length bound
+        double effective_distance =
+            linear_distance +
+            tool_length * angular_distance;
 
-        return std::max({MIN_DURATION, t_linear_vel, t_linear_acc, t_angular_vel, t_angular_acc});
+        // Include centripetal acceleration
+        double acceleration_factor =
+            A_FACTOR * effective_distance +
+            V_FACTOR * V_FACTOR *
+            tool_length *
+            angular_distance * angular_distance;
+
+        double t_linear_vel =
+            V_FACTOR * effective_distance /
+            MAX_LINEAR_SPEED;
+
+        double t_linear_acc =
+            std::sqrt(
+                acceleration_factor / MAX_LINEAR_ACC
+            );
+
+        double t_angular_vel =
+            V_FACTOR * angular_distance /
+            MAX_ANGULAR_SPEED;
+
+        double t_angular_acc =
+            std::sqrt(
+                A_FACTOR * angular_distance /
+                MAX_ANGULAR_ACC
+            );
+
+        return TIME_SCALE*std::max({
+            MIN_DURATION,
+            t_linear_vel,
+            t_linear_acc,
+            t_angular_vel,
+            t_angular_acc
+        });
     }
 
-    double calculate_position_error() {
-        return Eigen::Vector3d(xt - ee_x, yt - ee_y, zt - ee_z).norm();
+    double calculate_position_error()
+    {
+        Eigen::Isometry3d T_BG =
+            get_current_tcp_pose();
+
+        Eigen::Vector3d p_target(xt, yt, zt);
+
+        return (
+            p_target - T_BG.translation()
+        ).norm();
     }
 
-    double calculate_orientation_error() {
-        Eigen::Quaterniond q_current(rpy_to_rotation(ee_roll, ee_pitch, ee_yaw));
-        return q_current.normalized().angularDistance(q_target);
+    double calculate_orientation_error()
+    {
+        Eigen::Isometry3d T_BG =
+            get_current_tcp_pose();
+
+        Eigen::Quaterniond q_current(
+            T_BG.linear()
+        );
+
+        return q_current.normalized()
+                        .angularDistance(q_target);
     }
 
     bool is_target_reached() {
@@ -676,10 +830,52 @@ private:
     SteadyClock::time_point validated_at;
 
     // Shared path geometry: linear translation and quaternion SLERP.
-    KDL::Frame trajectory_frame(double s) const {
-        Eigen::Quaterniond q = q_start.slerp(s, q_target).normalized();
-        return KDL::Frame(KDL::Rotation::Quaternion(q.x(), q.y(), q.z(), q.w()),
-            KDL::Vector(xs + (xt - xs) * s, ys + (yt - ys) * s, zs + (zt - zs) * s));
+    KDL::Frame trajectory_frame(double s) const
+    {
+        // 1. Interpolate TCP orientation
+        Eigen::Quaterniond q_tcp =
+            q_start.slerp(s, q_target).normalized();
+
+        // 2. Interpolate TCP position in Base Frame
+        Eigen::Vector3d p_tcp(
+            xs + (xt - xs) * s,
+            ys + (yt - ys) * s,
+            zs + (zt - zs) * s
+        );
+
+        // 3. Desired TCP pose in base frame
+        Eigen::Isometry3d T_BG =
+            Eigen::Isometry3d::Identity();
+
+        T_BG.linear() =
+            q_tcp.toRotationMatrix();
+
+        T_BG.translation() = p_tcp;
+
+        // 4. Convert TCP pose into flange pose
+        Eigen::Isometry3d T_BF =
+            T_BG * get_flange_to_tcp().inverse();
+
+        // 5. Convert Eigen pose into KDL frame
+        Eigen::Quaterniond q_flange(T_BF.linear());
+        q_flange.normalize();
+
+        Eigen::Vector3d p_flange =
+            T_BF.translation();
+
+        return KDL::Frame(
+            KDL::Rotation::Quaternion(
+                q_flange.x(),
+                q_flange.y(),
+                q_flange.z(),
+                q_flange.w()
+            ),
+            KDL::Vector(
+                p_flange.x(),
+                p_flange.y(),
+                p_flange.z()
+            )
+        );
     }
 
     bool check_preflight_joints(const JointVector& q, std::string& reason) const {
@@ -753,7 +949,23 @@ private:
         if (!std::isfinite(distance) || !std::isfinite(angle) || distance > MAX_LINEAR_STEP + 1e-9 || angle > MAX_ANGULAR_STEP + 1e-9) {
             RCLCPP_WARN(nh->get_logger(), "Action rejected: invalid path size."); return false;
         }
-        int samples = std::max({1, static_cast<int>(std::ceil(distance / PREFLIGHT_LINEAR_STEP)), static_cast<int>(std::ceil(angle / PREFLIGHT_ANGULAR_STEP))});
+        double flange_distance_bound =
+            distance + p_FG.norm() * angle;
+
+        int samples = std::max({
+            1,
+            static_cast<int>(
+                std::ceil(
+                    flange_distance_bound /
+                    PREFLIGHT_LINEAR_STEP
+                )
+            ),
+            static_cast<int>(
+                std::ceil(
+                    angle / PREFLIGHT_ANGULAR_STEP
+                )
+            )
+        });
         double min_sigma = std::numeric_limits<double>::infinity();
         std::string reason;
         for (int i = 0; i <= samples; ++i) {
@@ -811,6 +1023,8 @@ public:
 
         pub_command = nh->create_publisher<lwr_controllers::msg::PoseRPY>("/lwr/one_task_inverse_kinematics/command", 10);
         
+        pub_tooltip = nh->create_publisher<lwr_controllers::msg::PoseRPYStamped>("/cartesian_position/pose/gripper_tooltip",10);
+
         sub_target_pose = nh->create_subscription<lwr_controllers::msg::PoseRPY>("/ee_target_pose",1,std::bind(&SmoothTrajNode::callback_target_pose, this, std::placeholders::_1));
         
         sub_joint_states = nh->create_subscription<sensor_msgs::msg::JointState>("/lwr/joint_states", rclcpp::SensorDataQoS(), std::bind(&SmoothTrajNode::callback_joint_states, this, std::placeholders::_1));
@@ -856,37 +1070,18 @@ public:
             return;
         }
 
-        // ── All 6-DoF deltas are expressed in the EE's local frame ────────────
-        //
-        // Both the linear displacement and the angular rotation are given in
-        // the end-effector's own coordinate frame, NOT the world frame.
-        //
-        // Linear: rotate the local displacement into world coordinates first.
-        //   p_world_delta = R_current * [dx, dy, dz]ᵀ
-        //
-        // Angular: post-multiply the orientation (delta applied in EE frame).
-        //   R_new = R_current * R_delta
-        //
-        // ZYX convention (KDL GetRPY / Rotation::RPY):  R = Rz * Ry * Rx
-
-        xs  = ee_x;
-        ys  = ee_y;
-        zs  = ee_z;
-
-        // Current EE rotation matrix (ZYX: R = Rz * Ry * Rx)
+        // TCP Base control: all increments are expressed in Base axes.
+        // Rotation center is the TCP, not the Base origin.
         capture_start_pose();
-
         Eigen::Matrix3d R_cur = q_start.toRotationMatrix();
-
-        q_start = Eigen::Quaterniond(R_cur).normalized();
 
         // ── Safety clamping ───────────────────────────────────────────────────
         // Linear: preserve direction, clamp magnitude to MAX_LINEAR_STEP
-        Eigen::Vector3d dp_local(msg->linear.x, msg->linear.y, msg->linear.z);
+        Eigen::Vector3d dp_base(msg->linear.x, msg->linear.y, msg->linear.z);
         {
-            double lin_norm = dp_local.norm();
+            double lin_norm = dp_base.norm();
             if (lin_norm > MAX_LINEAR_STEP) {
-                dp_local *= MAX_LINEAR_STEP / lin_norm;
+                dp_base *= MAX_LINEAR_STEP / lin_norm;
                 RCLCPP_WARN(nh->get_logger(), "[smooth_traj_node] Linear step clamped: "
                          "%.4f m -> %.4f m (MAX_LINEAR_STEP)", lin_norm, MAX_LINEAR_STEP);
             }
@@ -903,16 +1098,14 @@ public:
             }
         }
 
-        // ── Position target: map local displacement to world frame ────────────
-        Eigen::Vector3d dp_world = R_cur * dp_local;
-        xt = xs + dp_world(0);
-        yt = ys + dp_world(1);
-        zt = zs + dp_world(2);
+        // TCP translation along Base axes, independent of rotation.
+        xt = xs + dp_base.x();
+        yt = ys + dp_base.y();
+        zt = zs + dp_base.z();
 
-        // ── Orientation target: compose rotations in EE frame ─────────────────
-        Eigen::Matrix3d R_delta = rpy_to_rotation(da(0), da(1), da(2));
-
-        Eigen::Matrix3d R_new = R_cur * R_delta;
+        // Rotate about Base-aligned axes through the TCP.
+        Eigen::Matrix3d R_delta = rpy_to_rotation(da.x(), da.y(), da.z());
+        Eigen::Matrix3d R_new = R_delta * R_cur;
 
         // Extract ZYX Euler angles — must match KDL::Rotation::GetRPY()
         // (kept only for the log line below; interpolation uses q_start/q_target)
@@ -938,7 +1131,7 @@ public:
         RCLCPP_INFO(nh->get_logger(), "[smooth_traj_node] New action received (after clamping):");
         RCLCPP_INFO(nh->get_logger(), "  delta  : dx=%.4f  dy=%.4f  dz=%.4f  "
                  "droll=%.4f  dpitch=%.4f  dyaw=%.4f",
-                 dp_local(0), dp_local(1), dp_local(2),
+                 dp_base(0), dp_base(1), dp_base(2),
                  da(0), da(1), da(2));
         RCLCPP_INFO(nh->get_logger(), "  target : x=%.4f  y=%.4f  z=%.4f  "
                  "roll=%.4f  pitch=%.4f  yaw=%.4f",
@@ -976,6 +1169,28 @@ public:
         // Convert target orientation to quaternion
         q_target = Eigen::Quaterniond(rpy_to_rotation(rt, pt, yt_)).normalized();
 
+        // Absolute target topic still represents flange pose
+        Eigen::Isometry3d T_BF_target =
+            Eigen::Isometry3d::Identity();
+
+        T_BF_target.linear() =
+            q_target.toRotationMatrix();
+
+        T_BF_target.translation() =
+            Eigen::Vector3d(xt, yt, zt);
+
+        // Convert absolute flange target to TCP target
+        Eigen::Isometry3d T_BG_target =
+            T_BF_target * get_flange_to_tcp();
+
+        xt = T_BG_target.translation().x();
+        yt = T_BG_target.translation().y();
+        zt = T_BG_target.translation().z();
+
+        q_target = Eigen::Quaterniond(
+            T_BG_target.linear()
+        ).normalized();
+
         // Check translation and rotation distance
         double linear_distance = Eigen::Vector3d(xt - xs, yt - ys, zt - zs).norm();
         double angular_distance = q_start.angularDistance(q_target);
@@ -996,7 +1211,7 @@ public:
 
         RCLCPP_INFO(nh->get_logger(), "Calculated trajectory duration: %.3f s", T);
 
-        RCLCPP_INFO(nh->get_logger(), "Absolute target received: x=%.4f, y=%.4f, z=%.4f, roll=%.4f, pitch=%.4f, yaw=%.4f", xt, yt, zt, rt, pt, yt_);
+        RCLCPP_INFO(nh->get_logger(), "Absolute flange target converted: TCP x=%.4f, y=%.4f, z=%.4f, flange roll=%.4f, pitch=%.4f, yaw=%.4f", xt, yt, zt, rt, pt, yt_);
     }
 
     // Joint state callback
@@ -1079,6 +1294,7 @@ public:
         }
         last_pose_time = std::chrono::steady_clock::now();
 
+        publish_tooltip_pose(pose_msg->header);
         // ── initialise command_msg once with the robot's starting pose ────────
         if (!pose_initialized) {
             command_msg.id                = 0;   // 0 = full pose (pos + orient)
@@ -1109,11 +1325,20 @@ public:
 
         // ── start executing when a new action has been latched ────────────────
         if (action_pending) {
+            Eigen::Isometry3d T_BG_current =
+                get_current_tcp_pose();
+
+            Eigen::Vector3d p_start(xs, ys, zs);
+
+            Eigen::Quaterniond q_current(
+                T_BG_current.linear()
+            );
             if (std::chrono::duration<double>(SteadyClock::now() - validated_at).count() > 0.2 ||
                 (joint_positions - validated_start_joints).cwiseAbs().maxCoeff() > 0.002 ||
                 joint_velocities.cwiseAbs().maxCoeff() > PREFLIGHT_MAX_START_SPEED ||
-                Eigen::Vector3d(ee_x - xs, ee_y - ys, ee_z - zs).norm() > 0.001 ||
-                Eigen::Quaterniond(rpy_to_rotation(ee_roll, ee_pitch, ee_yaw)).angularDistance(q_start) > 0.01) {
+                (T_BG_current.translation() - p_start).norm()
+                > 0.001 || q_current.normalized().angularDistance(q_start)> 0.01) 
+                {
                 action_pending = false;
                 RCLCPP_WARN(nh->get_logger(), "Action rejected: initial state changed after preflight.");
                 return;
