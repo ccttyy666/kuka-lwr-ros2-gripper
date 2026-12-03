@@ -5,23 +5,81 @@
  *           which is designed to publish command for one_task controller.
  *           
  *           
- * Node:     rosrun gripper_trajectory smooth_traj
+ * Node:     ros2 run gripper_trajectory smooth_traj
  ************************************************************************/
 /*
- * ultrasound_traj_node.cpp
+ * File: smooth_traj.cpp
+ * Author: Tingyu Chen
  *
- * Subscribes to /ee_action (geometry_msgs/Twist) for a relative 6-DoF delta:
- *   linear.x/y/z  -> dx, dy, dz  [metres]
- *   angular.x/y/z -> droll, dpitch, dyaw  [radians]
- *   All increments use Base axes; rotation is centered at the TCP.
+ * Description:
+ *   High-level Cartesian trajectory generation node for the KUKA LWR4+
+ *   robot using the one_task_inverse_kinematics controller.
  *
- * On receipt, executes one smooth (5th-order polynomial) step from the
- * current TCP pose to the target TCP pose, then holds the target pose and
- * waits for the next action.
+ * Control Mode:
+ *   TCP Base control with 6-DoF relative motion commands.
  *
- * Topic in  : /ee_action            (geometry_msgs/Twist)
- * Topic in  : /cartesian_position/pose/end_effector  (lwr_controllers/PoseRPY)
- * Topic out : /lwr/one_task_inverse_kinematics/command (lwr_controllers/PoseRPY)
+ *   - Translation is expressed along the Base coordinate axes.
+ *   - Rotation is performed about Base-aligned axes passing through
+ *     the Tool Center Point (TCP).
+ *   - Translation and rotation are calculated independently to avoid
+ *     unintended TCP displacement during pure rotational commands.
+ *
+ * Motion Commands:
+ *   1. Relative TCP displacement:
+ *      linear.x/y/z  -> dx, dy, dz             [m]
+ *      angular.x/y/z -> droll, dpitch, dyaw    [rad]
+ *      These values represent finite increments, not velocities.
+ *
+ *   2. Absolute flange pose:
+ *      Full Cartesian position and orientation command (id = 0),
+ *      internally converted into the corresponding TCP target pose.
+ *
+ * Trajectory Generation:
+ *   - Fifth-order polynomial time scaling.
+ *   - Linear interpolation of TCP position.
+ *   - Quaternion SLERP for TCP orientation interpolation.
+ *   - Homogeneous transformations between flange and TCP frames.
+ *   - Dynamic trajectory duration calculation based on translational
+ *     and rotational velocity and acceleration limits.
+ *
+ * Safety Mechanisms:
+ *   - Maximum translational and rotational step limits.
+ *   - Joint position, velocity and acceleration monitoring.
+ *   - Forward kinematics consistency verification.
+ *   - Jacobian singularity detection using SVD.
+ *   - Damped Least Squares (DLS) inverse kinematics.
+ *   - Pre-execution trajectory feasibility validation.
+ *   - Predictive safety checks during trajectory execution.
+ *   - Feedback timeout detection and fault handling.
+ *   - Target convergence verification and settling timeout.
+ *
+ * Execution:
+ *   Each accepted command generates a point-to-point Cartesian
+ *   trajectory from the current TCP pose to the desired TCP pose.
+ *   At each trajectory step, the desired TCP pose is converted into
+ *   a flange pose and published to the inverse kinematics controller.
+ *   After convergence, the controller retains the final target pose
+ *   until a new valid motion command is received.
+ *
+ * Subscribed Topics:
+ *   /ee_action
+ *       geometry_msgs/msg/Twist
+ *
+ *   /ee_target_pose
+ *       lwr_controllers/msg/PoseRPY
+ *
+ *   /cartesian_position/pose/end_effector
+ *       lwr_controllers/msg/PoseRPYStamped
+ *
+ *   /lwr/joint_states
+ *       sensor_msgs/msg/JointState
+ *
+ * Published Topic:
+ *   /lwr/one_task_inverse_kinematics/command
+ *       lwr_controllers/msg/PoseRPY
+ *
+ * ROS2 Execution:
+ *   ros2 run gripper_trajectory smooth_traj
  */
 
 #include "rclcpp/rclcpp.hpp"
@@ -216,7 +274,7 @@ private:
     // Trajectory parameters
     double T = 1.0;
 
-    static constexpr double TIME_SCALE = 2.0; //this para enlongs the traj during time 
+    static constexpr double TIME_SCALE = 8.0; //this para enlongs the traj during time 
 
     static constexpr double MIN_DURATION = 0.5;       // s
     static constexpr double MAX_LINEAR_SPEED = 0.05;  // m/s
