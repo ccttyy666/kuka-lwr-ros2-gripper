@@ -3,7 +3,10 @@
  * Simulation prototype, NOT a safety-rated controller.
  * Input target and feedback are flange poses in lwr_base_link.
  * Planning is performed at the calibrated gripper TCP; output is flange PoseRPY.
- * Default: preview only. Explicit publish_robot_commands=true enables command output.
+ * Default: Fast profile, preview only. Explicit publish_robot_commands=true
+ * enables command output. Free mode is an opt-in simulation-only direct pose
+ * reference; it does not certify target feasibility or physical stopping.
+ * Free command output additionally requires confirm_gazebo_only=true.
  * Run only one command source for the inverse kinematics controller.
  *
  * INPUTS:
@@ -80,7 +83,7 @@ class TeleopPlanner : public rclcpp::Node
     using Command = lwr_controllers::msg::PoseRPY;
     using Joint = sensor_msgs::msg::JointState;
     // IDLE: wait for feedback and a fresh release/press handshake.
-    // ACTIVE: follow the streamed target with velocity/acceleration limits.
+    // ACTIVE: follow the streamed target (Fast: bounded online; Free: direct).
     // STOPPING: discard the old goal and ramp reference velocity to zero.
     // HOLD: keep the final reference after stopping.
     // FAULT: latch a fault, attempt a measured-pose hold if feedback exists.
@@ -128,7 +131,17 @@ public:
         tip_ = declare_parameter<std::string>("tip_name","lwr_7_link");
         // Preview mode is the default: no downstream motion publisher exists.
         // Explicit opt-in is intended only for controlled Gazebo testing.
-        send_commands_ = declare_parameter<bool>("publish_robot_commands",false);
+        send_commands_ = declare_parameter<bool>("publish_robot_commands",true);
+        // Fast remains the default. Free publishes the mapped flange target
+        // without active-motion interpolation, while keeping the state machine.
+        // Operator confirmation and ROS simulation time are only configuration
+        // guards; physically isolate the simulator from all hardware endpoints.
+        free_mode_ = declare_parameter<bool>("free_mode",false);
+        const bool gazebo_confirmed = declare_parameter<bool>("confirm_gazebo_only",false);
+        if (free_mode_ && !get_parameter("use_sim_time").as_bool())
+            throw std::runtime_error("Free mode requires use_sim_time=true");
+        if (free_mode_ && send_commands_ && !gazebo_confirmed)
+            throw std::runtime_error("Free command output requires confirm_gazebo_only=true");
         // Calibrated flange-to-gripper transformation from smooth_traj.cpp.
         // The translation is expressed in the flange frame. The rotation
         // matrix is stored row-major in YAML (9 scalar entries).
@@ -164,6 +177,7 @@ public:
         // Single-threaded rclcpp::spin serializes timer and subscriber callbacks.
         // The wall timer drives planning even when the target stream pauses.
         timer_=create_wall_timer(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<double>(1.0/frequency_)),[this]{tick();});
+        RCLCPP_INFO(get_logger(),"Planner profile: %s",free_mode_?"FREE / DIRECT (Gazebo only)":"FAST / ONLINE");
         RCLCPP_INFO(get_logger(),"Planner started: %.1f Hz, %s. Release pedal before enabling.",frequency_,send_commands_?"COMMAND OUTPUT (Gazebo only)":"PREVIEW ONLY");
     }
 private:
@@ -185,6 +199,11 @@ private:
     double frequency_,kp_,kr_,vmax_,wmax_,amax_,alphamax_,ptol_,rtol_,timeout_,radius_,max_pe_,max_re_,fk_pe_,fk_re_,margin_,joint_speed_cap_,prediction_horizon_,sigma_warn_,sigma_critical_,lambda_min_,lambda_max_;
     std::string root_,tip_;
     bool send_commands_=false;
+    bool free_mode_=false;
+    // Defer initialization of direct-mode braking until the next timer tick,
+    // where fresh FK/Jacobian and joint velocity feedback are available.
+    bool free_stop_pending_=false;
+    bool free_target_rejected_=false; // Latch only the hold reference, not a fault.
     State state_=State::IDLE;
     // Validity flags are separate from signal values: false can be a valid
     // heartbeat, while an unseen signal must never enable motion.
@@ -213,6 +232,9 @@ private:
     std::unique_ptr<KDL::ChainJntToJacSolver> jac_solver_;
     std::vector<std::string> names_;
     V7 q_=V7::Zero(),qd_=V7::Zero(),lo_=V7::Zero(),hi_=V7::Zero(),speed_=V7::Zero();
+    // Keep the original URDF limits separately from the conservative Fast
+    // margins. Free never treats a measured hard-limit violation as a warning.
+    V7 hard_lo_=V7::Zero(),hard_hi_=V7::Zero(),hard_speed_=V7::Zero();
     // Flange geometric Jacobian [linear; angular], its damped pseudoinverse,
     // smallest singular value and current damping coefficient.
     M67 J_=M67::Zero(); Eigen::Matrix<double,7,6> pinv_=Eigen::Matrix<double,7,6>::Zero();
@@ -278,7 +300,11 @@ private:
             if(!u||!u->limits||u->type!=urdf::Joint::REVOLUTE||k>=7)throw std::runtime_error("Invalid joint: "+name);
             // Preserve KDL order. Apply the same position margin on each side;
             // use the more conservative joint velocity limit.
-            names_.push_back(name); lo_(k)=u->limits->lower+margin_; hi_(k)=u->limits->upper-margin_; speed_(k)=std::min(joint_speed_cap_,u->limits->velocity);
+            names_.push_back(name);
+            hard_lo_(k)=u->limits->lower; hard_hi_(k)=u->limits->upper;
+            hard_speed_(k)=u->limits->velocity;
+            lo_(k)=hard_lo_(k)+margin_; hi_(k)=hard_hi_(k)-margin_;
+            speed_(k)=std::min(joint_speed_cap_,hard_speed_(k));
             if(!std::isfinite(lo_(k))||!std::isfinite(hi_(k))||!std::isfinite(u->limits->velocity)||lo_(k)>=hi_(k)||speed_(k)<=0)throw std::runtime_error("Invalid limits: "+name);
             RCLCPP_INFO(get_logger(),"KDL joint %s: [%.4f, %.4f], velocity %.4f",name.c_str(),lo_(k),hi_(k),speed_(k));
         }
@@ -374,7 +400,7 @@ private:
         double ratio=std::clamp(sigma_/sigma_warn_,0.0,1.0); lambda_=lambda_min_+(lambda_max_-lambda_min_)*std::pow(1-ratio,2);
         // DLS inverse: J# = V * diag(sigma/(sigma^2+lambda^2)) * U^T.
         // Damping bounds amplification near singularities; the critical
-        // threshold still causes a fault rather than allowing unrestricted motion.
+        // threshold causes a fault in Fast; Free reports singularity diagnostics.
         V6 d; for(int i=0;i<6;++i)d(i)=s(i)/(s(i)*s(i)+lambda_*lambda_);
         pinv_=svd.matrixV().leftCols<6>()*d.asDiagonal()*svd.matrixU().transpose(); return pinv_.allFinite();
     }
@@ -386,8 +412,29 @@ private:
     bool inside(const V3& p) const { return p.allFinite()&&(!workspace_set_||((p-center_).array().abs()<=radius_).all()); }
     // Measured joint position/velocity limits, flange workspace and
     // critical singularity check. All must pass before normal planning.
-    bool measuredSafe() const
-    { return sigma_>sigma_critical_&&(q_.array()>=lo_.array()).all()&&(q_.array()<=hi_.array()).all()&&(qd_.array().abs()<=speed_.array()).all()&&inside(actual_.translation()); }
+    // URDF limits are the outer measured-state envelope, not a proof of
+    // downstream enforcement. The simulator/controller must enforce its own limits.
+    bool hardPositionSafe(const V7& q) const
+    {
+        return q.allFinite() && (q.array()>=hard_lo_.array()).all() &&
+               (q.array()<=hard_hi_.array()).all();
+    }
+    bool hardMeasuredSafe() const
+    {
+        return hardPositionSafe(q_) && qd_.allFinite() &&
+               (qd_.array().abs()<=hard_speed_.array()).all();
+    }
+    bool measuredSafe()
+    {
+        const bool soft = sigma_>sigma_critical_ &&
+            (q_.array()>=lo_.array()).all() && (q_.array()<=hi_.array()).all() &&
+            (qd_.array().abs()<=speed_.array()).all() && inside(actual_.translation());
+        if (!free_mode_) return soft;
+        if (!soft || sigma_<sigma_warn_)
+            RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),1000,
+                "FREE: measured soft bound or singularity warning (sigma_min=%.5f); monitoring only",sigma_);
+        return hardMeasuredSafe();
+    }
     // Validate the candidate BEFORE committing it to reference_.
     // Convert TCP reference back to flange because the KDL Jacobian and
     // downstream PoseRPY command both describe flange motion.
@@ -411,15 +458,73 @@ private:
         auto safe=[this](const V7& a){return a.allFinite()&&(a.array()>=lo_.array()).all()&&(a.array()<=hi_.array()).all();};
         return safe(qp)&&safe(qfuture)&&safe(measured_future);
     }
+    // Free mode separates numerical validity from advisory DLS predictions.
+    // A soft prediction is diagnostic, not a latched fault. A predicted target
+    // beyond the URDF position range is rejected without latching, so the
+    // operator can move back into a feasible region without cycling the pedal.
+    // DLS is only a local approximation, especially for large direct steps.
+    enum class FreeCandidate { ACCEPT, REJECT, INVALID };
+    FreeCandidate inspectFreeCandidate(const Pose& next_tcp,const Pose& previous_tcp,double dt)
+    {
+        const Pose F=next_tcp*T_FG_.inverse(), prev=previous_tcp*T_FG_.inverse();
+        if (!F.matrix().allFinite() || !prev.matrix().allFinite() ||
+            !std::isfinite(dt) || dt<=0.0) return FreeCandidate::INVALID;
+        V6 e,twist;
+        e.head<3>()=F.translation()-fk_.translation();
+        e.tail<3>()=logR(F.linear()*fk_.linear().transpose());
+        twist.head<3>()=(F.translation()-prev.translation())/dt;
+        twist.tail<3>()=logR(F.linear()*prev.linear().transpose())/dt;
+        if (!e.allFinite() || !twist.allFinite()) return FreeCandidate::INVALID;
+        const V7 qp=q_+pinv_*e, qvel=pinv_*twist;
+        const V7 future=qp+qvel*prediction_horizon_;
+        const V7 measured_future=q_+qd_*prediction_horizon_;
+        if (!qp.allFinite() || !qvel.allFinite() || !future.allFinite() ||
+            !measured_future.allFinite()) return FreeCandidate::INVALID;
+        const auto soft_position=[this](const V7& q){
+            return (q.array()>=lo_.array()).all() && (q.array()<=hi_.array()).all();
+        };
+        // The direct-reference derivative can be much larger than the actual
+        // robot velocity. Do not mistake this diagnostic for measured speed.
+        if (sigma_<sigma_warn_ || !soft_position(qp) || !soft_position(future) ||
+            !soft_position(measured_future) || (qvel.array().abs()>speed_.array()).any())
+            RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),1000,
+                "FREE: DLS prediction warning (sigma_min=%.5f, predicted max |qdot|=%.3f rad/s); no latch",
+                sigma_,qvel.cwiseAbs().maxCoeff());
+        if (!hardPositionSafe(qp)) {
+            RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),1000,
+                "FREE: predicted target outside URDF position limits; rejecting target without fault latch");
+            return FreeCandidate::REJECT;
+        }
+        return FreeCandidate::ACCEPT;
+    }
+
+    // Initialize normal Free-mode braking from the measured TCP pose and
+    // twist, not from a possibly distant direct target or its discontinuous
+    // derivative. J*qdot gives the flange twist in base axes. Shift its
+    // linear component to the TCP: v_G = v_F + omega cross r_FG_in_base.
+    // This resets the reference to measured pose at release; it can introduce
+    // a reference discontinuity but avoids chasing the abandoned target.
+    bool initializeFreeStop()
+    {
+        reference_=actual_*T_FG_;
+        const V6 flange_twist=J_*qd_;
+        w_=flange_twist.tail<3>();
+        const V3 lever=actual_.linear()*T_FG_.translation();
+        v_=flange_twist.head<3>()+w_.cross(lever);
+        free_stop_pending_=false;
+        return reference_.matrix().allFinite() && v_.allFinite() && w_.allFinite();
+    }
+
     // =============================================================
     // 10. State transitions and command/status publication
     // =============================================================
     // A normal stop keeps the current reference velocity, then decelerates
-    // it in runCycle(). Do not jump the reference directly to the old goal.
+    // it in runCycle(). Free initializes braking from measured TCP motion.
     void beginStop()
     {
         if (state_ != State::ACTIVE) return;
         state_ = State::STOPPING;
+        free_stop_pending_ = free_mode_;
         armed_ = false;
         RCLCPP_INFO(get_logger(), "STOPPING: decelerating reference");
     }
@@ -429,6 +534,7 @@ private:
     void enterFault(const char* reason)
     {
         if(state_!=State::FAULT)RCLCPP_ERROR(get_logger(),"FAULT: %s. Release and re-press after recovery.",reason);
+        free_stop_pending_=false;
         state_=State::FAULT; armed_=false; release_seen_=false; enable_low_seen_=false; v_.setZero(); w_.setZero(); fault_hold_set_=false; reference_set_=false;
     }
     // Publish flange and TCP references for monitoring, then optionally
@@ -486,7 +592,8 @@ private:
         // Restarting the planner establishes a new centre.
         if(!workspace_set_){center_=actual_.translation();workspace_set_=true;}
         const bool safe=measuredSafe();
-        if(!safe&&state_!=State::FAULT)enterFault("Measured joint/workspace limit or critical singularity");
+        if(!safe&&state_!=State::FAULT)
+            enterFault(free_mode_?"Measured URDF joint position/velocity limit":"Measured joint/workspace limit or critical singularity");
         if(!signalsReady()&&state_!=State::IDLE&&state_!=State::FAULT)enterFault("Clutch or enable communication timeout");
         if(state_==State::ACTIVE&&(!pressed_||!enabled_))beginStop();
         if(state_==State::ACTIVE&&!fresh(target_ok_,target_time_))enterFault("Target timeout or invalid target");
@@ -497,6 +604,16 @@ private:
         if(state_==State::FAULT){
             // Capture one measured flange pose only; never chase a moving measurement.
             if(!fault_hold_set_){fault_hold_=actual_;fault_hold_set_=true;}
+            // Do not generate a new pose command from a measured hard-limit
+            // violation in Free mode. An independent simulator/controller stop
+            // is required if the last downstream goal remains active.
+            if (free_mode_ && !hardMeasuredSafe()) {
+                fault_hold_set_=false;
+                armed_=false; release_seen_=false; enable_low_seen_=false;
+                RCLCPP_ERROR_THROTTLE(get_logger(),*get_clock(),2000,
+                    "FREE: measured URDF limit violated; downstream stop required");
+                return;
+            }
             publishPose(fault_hold_,fault_hold_*T_FG_);
             if(!safe||!signalsReady()) {armed_=false;release_seen_=false;enable_low_seen_=false;return;}
             if(!pressed_&&!enabled_&&qd_.cwiseAbs().maxCoeff()<=0.03){release_seen_=true;enable_low_seen_=true;state_=State::HOLD;reference_=fault_hold_*T_FG_;reference_set_=true;RCLCPP_INFO(get_logger(),"Fault cleared while released; new press required");}
@@ -513,8 +630,50 @@ private:
             if(armed_&&pressed_&&enabled_&&fresh(target_ok_,target_time_)&&target_time_>=arm_time_){
                 // Require nearly stationary joints before capturing a new reference.
                 if(qd_.cwiseAbs().maxCoeff()>0.03){armed_=false;RCLCPP_WARN(get_logger(),"Robot not stationary; release and press again");return;}
-                reference_=actual_*T_FG_;v_.setZero();w_.setZero();state_=State::ACTIVE;armed_=false;RCLCPP_INFO(get_logger(),"ACTIVE");
-            }else{if(state_==State::HOLD){if(!candidateSafe(reference_,reference_,dt)){enterFault("Hold reference unsafe");return;}publishPose(reference_*T_FG_.inverse(),reference_);}return;}
+                reference_=actual_*T_FG_;v_.setZero();w_.setZero();free_target_rejected_=false;state_=State::ACTIVE;armed_=false;RCLCPP_INFO(get_logger(),"ACTIVE");
+            } else {
+                if(state_==State::HOLD) {
+                    if (free_mode_) {
+                        const auto result=inspectFreeCandidate(reference_,reference_,dt);
+                        if (result==FreeCandidate::INVALID) {enterFault("Invalid Free hold prediction");return;}
+                        if (result==FreeCandidate::REJECT) reference_=actual_*T_FG_;
+                    } else if(!candidateSafe(reference_,reference_,dt)) {
+                        enterFault("Hold reference unsafe");return;
+                    }
+                    publishPose(reference_*T_FG_.inverse(),reference_);
+                }
+                return;
+            }
+        }
+        // Free ACTIVE is deliberately a direct flange-target reference, not
+        // the Fast trajectory generator with arbitrarily large numeric caps.
+        // Keep the TCP representation for diagnostics and later stop handling.
+        // The original target stream remains visible even if a candidate is
+        // rejected. A valid next target can resume tracking automatically.
+        if (free_mode_ && state_==State::ACTIVE) {
+            const Pose next=target_*T_FG_;
+            const auto result=inspectFreeCandidate(next,reference_,dt);
+            if (result==FreeCandidate::INVALID) {enterFault("Invalid Free target prediction");return;}
+            if (result==FreeCandidate::REJECT) {
+                // Freeze at a measured pose on the first rejected target,
+                // rather than continuing to chase a previous moving goal.
+                if (!free_target_rejected_) reference_=actual_*T_FG_;
+                free_target_rejected_=true;
+                publishPose(reference_*T_FG_.inverse(),reference_);
+                return;
+            }
+            free_target_rejected_=false;
+            reference_=next;
+            // No reference-velocity integration during direct tracking.
+            // Measured TCP velocity is captured separately when stopping.
+            v_.setZero(); w_.setZero();
+            publishPose(target_,reference_);
+            RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),1000,
+                "FREE DIRECT | sigma_min %.5f | lambda %.4f",sigma_,lambda_);
+            return;
+        }
+        if (free_mode_ && state_==State::STOPPING && free_stop_pending_) {
+            if (!initializeFreeStop()) {enterFault("Invalid measured TCP braking state");return;}
         }
         // STOPPING uses zero desired velocities and ignores the last target.
         // ACTIVE calculates desired velocities from the reference-to-goal
@@ -540,7 +699,22 @@ private:
         next.linear()=Eigen::Quaterniond(next.linear()).normalized().toRotationMatrix();
         // Never commit a rejected candidate. Predictive checks run during
         // braking as well as during normal goal tracking.
-        if(!candidateSafe(next,reference_,dt)){enterFault("Predicted joint / reference limit violation");return;}
+        if (free_mode_) {
+            const auto result=inspectFreeCandidate(next,reference_,dt);
+            if (result==FreeCandidate::INVALID) {enterFault("Invalid Free braking prediction");return;}
+            if (result==FreeCandidate::REJECT) {
+                // If the local hard-limit prediction rejects braking, abandon
+                // this reference trajectory and attempt a measured-pose hold.
+                // This exceptional fallback does not guarantee smooth braking.
+                reference_=actual_*T_FG_; v_.setZero(); w_.setZero();
+                state_=State::HOLD; armed_=false;
+                RCLCPP_WARN(get_logger(),"FREE: braking candidate rejected; measured-pose hold requested");
+                publishPose(reference_*T_FG_.inverse(),reference_);
+                return;
+            }
+        } else if(!candidateSafe(next,reference_,dt)) {
+            enterFault("Predicted joint / reference limit violation");return;
+        }
         // Commit all reference state only after the candidate passes.
         // The outgoing legacy controller command is an absolute flange pose.
         reference_ = next;

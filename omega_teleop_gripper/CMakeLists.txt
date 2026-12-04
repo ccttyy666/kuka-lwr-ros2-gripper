@@ -30,4 +30,11 @@ target_link_libraries(teleop_planner Eigen3::Eigen)
 install(TARGETS omega_kuka_mapping teleop_planner DESTINATION lib/${PROJECT_NAME})
 install(PROGRAMS scripts/pedal_reader.py DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
+
+# Install ROS 2 launch descriptions.
+install(
+    DIRECTORY launch
+    DESTINATION share/${PROJECT_NAME}
+)
+
 ament_package()

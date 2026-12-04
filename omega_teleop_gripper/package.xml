@@ -20,6 +20,16 @@
   <depend>kdl_parser</depend>
   <depend>orocos_kdl_vendor</depend>
   <depend>urdf</depend>
+  <!-- ROS 2 launch dependencies -->
+  <exec_depend>launch</exec_depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+
+  <!-- Omega.7 master device driver -->
+  <exec_depend>omega</exec_depend>
+
+  <!-- Interactive terminal for keyboard control -->
+  <exec_depend>xterm</exec_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

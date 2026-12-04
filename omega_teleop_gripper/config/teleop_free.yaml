@@ -1,0 +1,65 @@
+# Free Motion profile for Gazebo trajectory inspection (ROS 2 Humble).
+# Load as an overlay AFTER the standard planner configuration.
+# This file selects direct pose tracking and relaxes upper-level Cartesian checks.
+# It does not enable command publication; measured URDF limits and watchdogs remain.
+# Never use this profile to command a physical robot. The simulation-time
+# launch guard is not a hardware isolation or safety interlock.
+
+omega_kuka_mapping:
+  ros__parameters:
+    free_mode: true  # Startup-only direct simulation profile.
+    # Unit relative displacement and rotation-angle scaling (dimensionless).
+    # Rotation locking and clutch reference resets remain unchanged.
+    position_scale: 1.0
+    orientation_scale: 1.0
+
+    # Compatibility values; Free bypasses Cartesian diagnostic increment clipping.
+    max_position_step: 1.0      # m
+    max_orientation_step: 1.0   # rad
+
+    # Compatibility values; Free bypasses finite Cartesian workspace/error bounds.
+    # Workspace radius is a per-axis cube half-width, not a sphere radius.
+    max_position_error: 1.5     # m
+    max_orientation_error: 3.15 # rad; above pi for principal rotation angle
+    workspace_radius: 3.0       # m
+
+    # Preserve the Fast profile's receive-time watchdog thresholds.
+    pose_timeout: 0.2           # s
+    pedal_timeout: 0.1          # s
+
+teleop_planner:
+  ros__parameters:
+    free_mode: true  # Startup-only direct simulation profile.
+    # ACTIVE uses direct pose references (gains and speed caps are unused).
+    # Acceleration caps are retained for controlled TCP reference braking.
+    # The 100 Hz timer, TCP calibration and downstream interface are unchanged.
+    position_gain: 15.0         # 1/s
+    orientation_gain: 15.0      # 1/s
+    max_linear_velocity: 1.0    # m/s
+    max_angular_velocity: 2.0   # rad/s
+    max_linear_acceleration: 5.0  # m/s^2
+    max_angular_acceleration: 10.0 # rad/s^2
+
+    # Compatibility values; direct ACTIVE tracking does not use these deadbands.
+    position_tolerance: 0.001   # m
+    orientation_tolerance: 0.005 # rad
+
+    # Compatibility values; Free ACTIVE bypasses Cartesian tracking bounds.
+    workspace_radius: 3.0       # m
+    max_position_error: 1.5     # m
+    max_orientation_error: 3.15 # rad
+
+    # Soft bounds are advisory in Free. Measured URDF hard bounds still fault;
+    # a locally predicted target outside URDF position bounds is rejected
+    # without latching. A subsequent valid target resumes automatically.
+    max_joint_velocity: 1.0     # rad/s; also capped by URDF
+    joint_limit_margin: 0.174532925 # rad (10 degrees)
+    prediction_horizon: 0.2     # s
+    sigma_warning: 0.1
+    sigma_critical: 0.01
+    lambda_min: 0.01
+    lambda_max: 0.3
+    communication_timeout: 0.2  # s; includes planner clutch watchdog
+    # Other parameters (FK tolerances, TCP calibration, KDL root/tip,
+    # planning frequency) are inherited from teleop_planner.yaml.
+    # publish_robot_commands is intentionally controlled only by launch.

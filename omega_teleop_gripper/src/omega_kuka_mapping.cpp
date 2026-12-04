@@ -70,7 +70,14 @@ public:
         max_orientation_error_ = this->declare_parameter<double>("max_orientation_error", 1.0);
         workspace_radius_ = this->declare_parameter<double>("workspace_radius", 1.5);
 
+        // Free mode bypasses only the Cartesian mapping limits. It still
+        // requires valid pose feedback, a live pedal and a new clutch edge.
+        // The simulation clock is a configuration guard, not hardware isolation.
+        free_mode_ = this->declare_parameter<bool>("free_mode", false);
+        if (free_mode_ && !this->get_parameter("use_sim_time").as_bool())
+            throw std::invalid_argument("Free mode requires use_sim_time=true (Gazebo only).");
         validateParameters();
+        RCLCPP_INFO(this->get_logger(), "Mapping profile: %s", free_mode_ ? "FREE (Gazebo only)" : "FAST");
 
         // Subscribers
         omega_pose_sub_ = this->create_subscription<geometry_msgs::msg::PoseStamped>("/omega0/pose", 1, std::bind(&OmegaKukaMapping::omegaPoseCallback, this, std::placeholders::_1));
@@ -122,6 +129,7 @@ private:
     // Rotation lock and non-blocking terminal keyboard input
     std::string target_frame_ = "lwr_base_link";
     bool rotation_locked_ = true;
+    bool free_mode_ = false;  // Startup-only simulation profile; never a hardware safety setting.
     Eigen::Matrix3d locked_rotation_ = Eigen::Matrix3d::Identity();
     bool keyboard_ready_ = false;
     struct termios original_terminal_{};
@@ -793,6 +801,11 @@ private:
         if (!workspace_initialized_ || !kuka_target_position_.allFinite() || !kuka_position_.allFinite())
             return false;
 
+        // Always reject non-finite inputs, but do not enforce a local
+        // Cartesian box in Free mode. The planner still checks robot feedback.
+        if (free_mode_)
+            return true;
+
         const bool actual_inside =
             (kuka_position_.array() >= workspace_min_.array()).all() &&
             (kuka_position_.array() <= workspace_max_.array()).all();
@@ -819,13 +832,23 @@ private:
     {
         return std::isfinite(position_error_norm_) &&
             std::isfinite(orientation_error_angle_) &&
-            position_error_norm_ <= max_position_error_ &&
-            orientation_error_angle_ <= max_orientation_error_;
+            (free_mode_ || (position_error_norm_ <= max_position_error_ &&
+                            orientation_error_angle_ <= max_orientation_error_));
     }
 
     // Limit Cartesian motion increments
     void calculateLimitedCommand()
     {
+        // In Free mode these values are diagnostic only. Publish the absolute
+        // target exactly as in Fast mode; do not clip the displayed error.
+        // Finite error magnitudes have already been checked by the caller.
+        if (free_mode_)
+        {
+            command_position_ = position_error_;
+            command_rotation_ = orientation_error_;
+            return;
+        }
+
         // Translation limit
         command_position_ = position_error_;
 
