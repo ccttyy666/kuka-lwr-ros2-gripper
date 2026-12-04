@@ -13,13 +13,13 @@ pose_init_node:
 
     # Target joint positions (rad)
     target_joint_positions:
-      - -0.43599
-      -  0.72318
-      - -0.53115
-      - -1.39626
-      -  0.40051
-      -  1.11764
-      - -0.64213
+      - -0.369312 # A1: -21.16deg
+      -  0.563567 # A2: 122.25deg
+      - -0.746826 # E1: -42.79deg
+      - -1.772207 # A3: -101.54deg
+      -  0.113272 # A4: 6.49deg
+      -  0.616450 # A5: 35.32deg
+      -  2.231927 # A6: 127.88deg
 
     # Dynamic trajectory duration
     min_trajectory_duration: 3.0

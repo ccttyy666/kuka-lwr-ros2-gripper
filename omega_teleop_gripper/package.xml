@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>omega_teleop_gripper</name>
+  <version>0.0.1</version>
+  <description>Omega7 master-slave teleoperation for KUKA LWR4+ with gripper.</description>
+
+  <maintainer email="tingyu@example.com">Tingyu Chen</maintainer>
+  <license>TODO</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+  <depend>rclcpp</depend>
+  <depend>geometry_msgs</depend>
+  <depend>sensor_msgs</depend>
+  <depend>std_msgs</depend>
+  <depend>lwr_controllers</depend>
+  <depend>eigen</depend>
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>python3-evdev</exec_depend>
+  <depend>kdl_parser</depend>
+  <depend>orocos_kdl_vendor</depend>
+  <depend>urdf</depend>
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>

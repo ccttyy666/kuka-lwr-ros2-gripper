@@ -1,0 +1,2 @@
+ATTR{idVendor}=="1451", ATTR{idProduct}=="0402", MODE="0666", SYMLINK+="omega_%k", GROUP="plugdev"
+SUBSYSTEM=="usb", ACTION=="add", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1451", ATTR{idProduct}=="0402", MODE="0664", GROUP="plugdev"
