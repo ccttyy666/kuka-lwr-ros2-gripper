@@ -189,7 +189,7 @@ private:
         SETTLING_TIMEOUT=positive("settling_timeout",10.0);
         SETTLING_DURATION=positive("settling_duration",0.1);
         JOINT_LIMIT_MARGIN=positive("joint_limit_margin",0.174532925);
-        JOINT_STATE_TIMEOUT=positive("joint_state_timeout",20);
+        JOINT_STATE_TIMEOUT=positive("joint_state_timeout",0.2);
         POSE_TIMEOUT=positive("pose_timeout",0.2);
         SIGMA_WARNING=positive("sigma_warning",0.1);
         SIGMA_CRITICAL=positive("sigma_critical",0.01);
@@ -213,17 +213,13 @@ private:
         return T;
     }
 
-    Eigen::Isometry3d get_current_flange_pose()
-    {
-        Eigen::Isometry3d T_BF =
-            Eigen::Isometry3d::Identity();
-
-        T_BF.linear() =
-            rpy_to_rotation(ee_roll, ee_pitch, ee_yaw);
-
-        T_BF.translation() =
-            Eigen::Vector3d(ee_x, ee_y, ee_z);
-
+    Eigen::Isometry3d get_current_flange_pose() {
+        // Direct matrix extraction avoids an Euler-angle round trip.
+        Eigen::Isometry3d T_BF = Eigen::Isometry3d::Identity();
+        for (int i = 0; i < 3; ++i) {
+            T_BF.translation()(i) = kdl_ee_frame.p(i);
+            for (int j = 0; j < 3; ++j) T_BF.linear()(i,j) = kdl_ee_frame.M(i,j);
+        }
         return T_BF;
     }
 
@@ -308,7 +304,7 @@ private:
     double ee_roll, ee_pitch, ee_yaw;
 
     // ── step execution state ─────────────────────────────────────────────────
-    bool pose_initialized = false;  // true after first pose callback
+    bool pose_initialized = false;  // true after valid internal FK
     bool action_pending   = false;  // a new action has been received
     bool executing        = false;  // currently interpolating a step
     bool settling          = false;  // trajectory finished
@@ -469,6 +465,16 @@ private:
     }
 
     bool can_accept_action() {
+        if (motion_fault) {
+            RCLCPP_WARN(nh->get_logger(), "Motion fault. Ignoring action.");
+            return false;
+        }
+        if (!refresh_internal_feedback()) {
+            if (completed_hold || executing || settling || action_pending)
+                trigger_motion_fault("Internal FK or joint feedback invalid/stale");
+            RCLCPP_WARN(nh->get_logger(), "Internal FK feedback not ready. Ignoring action.");
+            return false;
+        }
         if(!command_link_ready() || nh->now().nanoseconds()<=0) {
             RCLCPP_WARN(nh->get_logger(),"TCP controller link not ready; stop other command publishers");return false;
         }
@@ -584,29 +590,41 @@ private:
     // Joint safety parameters
     double JOINT_LIMIT_MARGIN = 0.174532925; // 10 deg
     // Feedback safety parameters
-    double JOINT_STATE_TIMEOUT = 20; // s
+    double JOINT_STATE_TIMEOUT = 0.2; // s
     double POSE_TIMEOUT = 20;        // s
 
     std::chrono::steady_clock::time_point last_pose_time;
+    // INTERNAL_FK_FEEDBACK_V1: all members are accessed on one executor thread.
+    std_msgs::msg::Header joint_header_, external_header_;
+    std::string feedback_root_ = "lwr_base_link";
+    std::size_t joint_generation_ = 0, fk_generation_ = 0;
+    std::size_t validated_joint_generation_ = 0;
+    std::size_t external_generation_ = 0, compared_external_generation_ = 0;
+    bool fk_command_initialized_ = false, external_pose_valid_ = false;
+    Eigen::Vector3d external_position_ = Eigen::Vector3d::Zero();
+    Eigen::Quaterniond external_rotation_ = Eigen::Quaterniond::Identity();
+    bool monitor_stationary_ = false;
+    std::size_t external_mismatch_count_ = 0;
+    std::chrono::steady_clock::time_point monitor_stationary_since_{};
+    Eigen::Matrix<double, 7, 1> monitor_anchor_ = Eigen::Matrix<double, 7, 1>::Zero();
+
+    // Check receive freshness using a monotonic clock, independently of ROS time.
+    bool joint_feedback_fresh() {
+        if (!joint_state_initialized) return false;
+        const double age = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - last_joint_state_time).count();
+        if (!std::isfinite(age) || age < 0.0 || age > JOINT_STATE_TIMEOUT) {
+            RCLCPP_WARN_THROTTLE(nh->get_logger(), *nh->get_clock(), 1000,
+                "Joint state feedback timeout: age=%.6f s, limit=%.6f s",
+                age, JOINT_STATE_TIMEOUT);
+            return false;
+        }
+        return true;
+    }
 
     bool check_feedback() {
-        if (!pose_initialized || !joint_state_initialized) return false;
-
-        const auto now = std::chrono::steady_clock::now();
-        double joint_age = std::chrono::duration<double>(now - last_joint_state_time).count();
-        double pose_age = std::chrono::duration<double>(now - last_pose_time).count();
-
-        if (joint_age < 0.0 || joint_age > JOINT_STATE_TIMEOUT) {
-            RCLCPP_WARN_THROTTLE(nh->get_logger(), *nh->get_clock(), 1000, "Joint state feedback timeout.");
-            return false;
-        }
-
-        if (pose_age < 0.0 || pose_age > POSE_TIMEOUT) {
-            RCLCPP_WARN_THROTTLE(nh->get_logger(), *nh->get_clock(), 1000, "EE pose feedback timeout.");
-            return false;
-        }
-
-        return true;
+        return joint_feedback_fresh() && pose_initialized && kinematics_valid &&
+               svd_valid && dls_valid && fk_generation_ == joint_generation_;
     }
 
     bool check_motion_safety() {
@@ -754,26 +772,124 @@ private:
     }
 
     // Compare KDL forward kinematics with measured EE pose
+    // External pose is an asynchronous diagnostic, NOT the trajectory clock.
+    // Cartesian Position Node stamps its publication at reception; the stamps
+    // do not establish that the two nodes evaluated the exact same joint sample.
+    // Compare only fresh, nearly contemporaneous, near-stationary observations.
+    // A credible paired stationary discrepancy latches a software fault.
     void verify_forward_kinematics() {
-        if (fk_verified) return;
-        if (!kinematics_valid || !pose_initialized || !check_feedback()) return;
+        const auto now = std::chrono::steady_clock::now();
+        // A stationary window avoids comparing in-flight observations during
+        // motion or immediately after a stop. It is not a hardware safety proof.
+        if (joint_velocities.cwiseAbs().maxCoeff() > 0.01) {
+            monitor_stationary_ = false;
+            external_mismatch_count_ = 0;
+            return;
+        }
+        if (!monitor_stationary_ ||
+            (joint_positions - monitor_anchor_).cwiseAbs().maxCoeff() > 0.001) {
+            monitor_anchor_ = joint_positions;
+            monitor_stationary_since_ = now;
+            monitor_stationary_ = true;
+            external_mismatch_count_ = 0;
+        }
+        if (!external_pose_valid_) {
+            external_mismatch_count_ = 0;
+            RCLCPP_WARN_THROTTLE(nh->get_logger(), *nh->get_clock(), 5000,
+                "External flange pose unavailable; internal FK remains the feedback source.");
+            return;
+        }
+        const double age = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - last_pose_time).count();
+        if (!std::isfinite(age) || age < 0.0 || age > POSE_TIMEOUT) {
+            external_mismatch_count_ = 0;
+            RCLCPP_WARN_THROTTLE(nh->get_logger(), *nh->get_clock(), 5000,
+                "External flange pose stale (%.3f s); internal FK feedback in use.", age);
+            return;
+        }
+        if (external_generation_ == compared_external_generation_ ||
+            !pose_initialized || !kinematics_valid ||
+            std::chrono::duration<double>(now - monitor_stationary_since_).count() < 0.2) return;
+        if (external_header_.frame_id != feedback_root_ ||
+            joint_header_.stamp.sec < 0 || external_header_.stamp.sec < 0 ||
+            joint_header_.stamp.nanosec >= 1000000000U ||
+            external_header_.stamp.nanosec >= 1000000000U) {
+            external_mismatch_count_ = 0;
+            return;
+        }
+        const auto clock_type = nh->get_clock()->get_clock_type();
+        const rclcpp::Time jt(joint_header_.stamp, clock_type);
+        const rclcpp::Time et(external_header_.stamp, clock_type);
+        if (jt.nanoseconds() <= 0 || et.nanoseconds() <= 0 ||
+            std::abs((et - jt).seconds()) > 0.02) {
+            external_mismatch_count_ = 0;
+            return;
+        }
+        compared_external_generation_ = external_generation_;
+        const Eigen::Isometry3d fk = get_current_flange_pose();
+        const double pe = (fk.translation() - external_position_).norm();
+        const double re = Eigen::Quaterniond(fk.linear()).normalized().angularDistance(external_rotation_);
+        if (!std::isfinite(pe) || !std::isfinite(re)) return;
+        // Diagnostic thresholds, not certified real-robot safety limits.
+        if (pe > 0.01 || re > 0.05) {
+            RCLCPP_WARN_THROTTLE(nh->get_logger(), *nh->get_clock(), 1000,
+                "External FK consistency warning: position=%.6f m, orientation=%.6f rad; verify model/frames before motion.", pe, re);
+            // Fail closed on a credible stationary discrepancy. If feedback is
+            // absent or unpaired, no claim of independent verification is made.
+            if (++external_mismatch_count_ >= 3)
+                trigger_motion_fault("Repeated stationary external flange pose inconsistency");
+        } else {
+            external_mismatch_count_ = 0;
+            if (!fk_verified) {
+                RCLCPP_INFO(nh->get_logger(),
+                    "External FK comparison: position=%.6f m, orientation=%.6f rad", pe, re);
+                fk_verified = true;
+            }
+        }
+    }
 
-        Eigen::Vector3d fk_position(kdl_ee_frame.p.x(), kdl_ee_frame.p.y(), kdl_ee_frame.p.z());
-        Eigen::Vector3d measured_position(ee_x, ee_y, ee_z);
-
-        double position_error = (fk_position - measured_position).norm();
-
-        double qx, qy, qz, qw;
-        kdl_ee_frame.M.GetQuaternion(qx, qy, qz, qw);
-
-        Eigen::Quaterniond q_fk(qw, qx, qy, qz);
-        Eigen::Quaterniond q_measured(rpy_to_rotation(ee_roll, ee_pitch, ee_yaw));
-
-        double orientation_error = q_fk.angularDistance(q_measured);
-
-        RCLCPP_INFO(nh->get_logger(), "FK error: position=%.6f m, orientation=%.6f rad", position_error, orientation_error);
-
-        fk_verified = true;
+    // Called only by the single-threaded executor's timer or action preflight.
+    // Reuse a computed state if no newer valid joint sample has arrived.
+    bool refresh_internal_feedback() {
+        if (!joint_feedback_fresh()) {
+            pose_initialized = false;
+            kinematics_valid = svd_valid = dls_valid = false;
+            monitor_stationary_ = false;
+            external_mismatch_count_ = 0;
+            return false;
+        }
+        if (pose_initialized && kinematics_valid && svd_valid && dls_valid &&
+            fk_generation_ == joint_generation_) return true;
+        pose_initialized = false;
+        kinematics_valid = svd_valid = dls_valid = false;
+        if (!update_kinematics() || !analyze_jacobian()) return false;
+        ee_x = kdl_ee_frame.p.x();
+        ee_y = kdl_ee_frame.p.y();
+        ee_z = kdl_ee_frame.p.z();
+        kdl_ee_frame.M.GetRPY(ee_roll, ee_pitch, ee_yaw);
+        if (!std::isfinite(ee_x) || !std::isfinite(ee_y) || !std::isfinite(ee_z) ||
+            !std::isfinite(ee_roll) || !std::isfinite(ee_pitch) || !std::isfinite(ee_yaw) ||
+            !get_current_flange_pose().matrix().allFinite()) {
+            kinematics_valid = svd_valid = dls_valid = false;
+            return false;
+        }
+        // Recheck receive age after computation, not only before it.
+        if (!joint_feedback_fresh()) return false;
+        fk_generation_ = joint_generation_;
+        pose_initialized = true;
+        if (!fk_command_initialized_) {
+            command_msg.id = 0;
+            command_msg.position.x = ee_x;
+            command_msg.position.y = ee_y;
+            command_msg.position.z = ee_z;
+            command_msg.orientation.roll = ee_roll;
+            command_msg.orientation.pitch = ee_pitch;
+            command_msg.orientation.yaw = ee_yaw;
+            fk_command_initialized_ = true;
+            RCLCPP_INFO(nh->get_logger(), "Internal FK feedback initialized. Waiting for /ee_action ...");
+        }
+        monitor_singularity();
+        return true;
     }
 
     // SVD results
@@ -1120,6 +1236,7 @@ private:
         }
         validated_start_joints = initial_q;
         validated_at = SteadyClock::now();
+        validated_joint_generation_ = joint_generation_;
         RCLCPP_INFO(nh->get_logger(), "Trajectory preflight passed: %d waypoints, minimum sigma=%.6f, elapsed=%.3f s", samples + 1, min_sigma, std::chrono::duration<double>(validated_at - start).count());
         return true;
     }
@@ -1156,8 +1273,9 @@ public:
         load_tcp_profile();
         load_joint_limits();
         initialize_kinematics();
+        feedback_root_ = nh->get_parameter("root_name").as_string();
 
-        sub_pose = nh->create_subscription<lwr_controllers::msg::PoseRPYStamped>("/cartesian_position/pose/end_effector", 10, std::bind(&SmoothTrajNode::callback_pose, this, std::placeholders::_1));
+        sub_pose = nh->create_subscription<lwr_controllers::msg::PoseRPYStamped>("/cartesian_position/pose/end_effector", rclcpp::SensorDataQoS().keep_last(1), std::bind(&SmoothTrajNode::callback_pose, this, std::placeholders::_1));
         sub_action = nh->create_subscription<geometry_msgs::msg::Twist>(
             "/ee_action", 1, std::bind(&SmoothTrajNode::callback_action, this, std::placeholders::_1));
 
@@ -1169,9 +1287,9 @@ public:
 
         sub_target_pose = nh->create_subscription<lwr_controllers::msg::PoseRPY>("/ee_target_pose",1,std::bind(&SmoothTrajNode::callback_target_pose, this, std::placeholders::_1));
         
-        sub_joint_states = nh->create_subscription<sensor_msgs::msg::JointState>("/lwr/joint_states", rclcpp::SensorDataQoS(), std::bind(&SmoothTrajNode::callback_joint_states, this, std::placeholders::_1));
+        sub_joint_states = nh->create_subscription<sensor_msgs::msg::JointState>("/lwr/joint_states", rclcpp::SensorDataQoS().keep_last(1), std::bind(&SmoothTrajNode::callback_joint_states, this, std::placeholders::_1));
 
-        RCLCPP_INFO(nh->get_logger(), "[smooth_traj_node] Ready. Waiting for first pose...");
+        RCLCPP_INFO(nh->get_logger(), "[smooth_traj_node] Ready. Waiting for valid joint feedback and internal FK...");
 
         safety_timer = nh->create_wall_timer(std::chrono::milliseconds(20), std::bind(&SmoothTrajNode::callback_safety, this));
 
@@ -1179,23 +1297,154 @@ public:
 
     // Periodic safety watchdog
     void callback_safety() {
-        if(motion_fault) return;
-        if(completed_hold && !executing && !settling && !action_pending) {
-            if(!check_predictive_safety(command_msg)) {trigger_motion_fault("Final TCP hold unsafe");return;}
+        const bool ready = refresh_internal_feedback();
+        if (ready) {
+            auto header = joint_header_;
+            header.frame_id = feedback_root_;
+            publish_tooltip_pose(header);
+            verify_forward_kinematics();
+        }
+        if (motion_fault) return;
+        const bool active = executing || settling || action_pending || completed_hold;
+        if (!ready) {
+            if (active) trigger_motion_fault("Internal FK or joint feedback invalid/stale");
+            return;
+        }
+        if (!active) return;
+        if (!command_link_ready()) {trigger_motion_fault("TCP command source/link changed");return;}
+        if (completed_hold && !executing && !settling && !action_pending) {
+            if (!check_predictive_safety(command_msg)) {trigger_motion_fault("Final TCP hold unsafe");return;}
             publish_tcp_command(command_msg);
             return;
         }
-        if (!executing && !settling && !action_pending) return;
-        if(!command_link_ready()) {trigger_motion_fault("TCP command source/link changed");return;}
+        if (motion_fault) return;
 
-        if (!check_motion_safety()) {
-            if (action_pending && !executing && !settling) {
-                action_pending = false;
-                RCLCPP_WARN(nh->get_logger(), "Action rejected: safety state changed before execution.");
-            } else {
-                trigger_motion_fault("Safety watchdog triggered.");
+        if (executing || settling || action_pending) {
+            if (!check_motion_safety()) {
+                if (action_pending && !executing && !settling) {
+                    action_pending = false;
+                    RCLCPP_WARN(nh->get_logger(), "Action rejected: safety state changed before execution.");
+                } else {
+                    trigger_motion_fault("Motion safety check failed.");
+                }
+                return;
             }
         }
+
+        // ── start executing when a new action has been latched ────────────────
+        if (action_pending) {
+            // Preflight ran synchronously. Require a newer measured sample
+            // before starting, then retain all original start-state checks.
+            if (joint_generation_ == validated_joint_generation_) {
+                if (std::chrono::duration<double>(SteadyClock::now() - validated_at).count() > 0.2) {
+                    action_pending = false;
+                    RCLCPP_WARN(nh->get_logger(), "Action rejected: no fresh joint sample after preflight.");
+                }
+                return;
+            }
+            Eigen::Isometry3d T_BG_current =
+                get_current_tcp_pose();
+
+            Eigen::Vector3d p_start(xs, ys, zs);
+
+            Eigen::Quaterniond q_current(
+                T_BG_current.linear()
+            );
+            if (std::chrono::duration<double>(SteadyClock::now() - validated_at).count() > 0.2 ||
+                (joint_positions - validated_start_joints).cwiseAbs().maxCoeff() > 0.002 ||
+                joint_velocities.cwiseAbs().maxCoeff() > PREFLIGHT_MAX_START_SPEED ||
+                (T_BG_current.translation() - p_start).norm()
+                > 0.001 || q_current.normalized().angularDistance(q_start)> 0.01) 
+                {
+                action_pending = false;
+                RCLCPP_WARN(nh->get_logger(), "Action rejected: initial state changed after preflight.");
+                return;
+            }
+            action_pending  = false;
+            completed_hold  = false;
+            executing       = true;
+            step_start_time = nh->now();
+            RCLCPP_INFO(nh->get_logger(), "[smooth_traj_node] Executing step (T=%.2f s) ...", T);
+        }
+
+        // ── interpolate and publish ───────────────────────────────────────────
+        // Interpolate using elapsed ROS time, not the number of timer ticks.
+        if (executing) {
+            double elapsed = (nh->now() - step_start_time).seconds();
+            double Rho      = elapsed / T;
+            bool   finished  = Rho >= 1.0;
+            Rho = std::min(std::max(Rho, 0.0), 1.0);
+
+            // Same 5th-order polynomial timing law as smooth_traj.h, now
+            // parameterised directly by time fraction Rho instead of a step
+            // count, and shared by both position and the orientation slerp.
+            double Sigma = 10.0*std::pow(Rho,3) - 15.0*std::pow(Rho,4) + 6.0*std::pow(Rho,5);
+
+            KDL::Frame frame = trajectory_frame(Sigma);
+            lwr_controllers::msg::PoseRPY candidate;
+            candidate.id = 0;
+            candidate.position.x = frame.p.x();
+            candidate.position.y = frame.p.y();
+            candidate.position.z = frame.p.z();
+            double roll, pitch, yaw;
+            frame.M.GetRPY(roll, pitch, yaw);
+            candidate.orientation.roll = roll;
+            candidate.orientation.pitch = pitch;
+            candidate.orientation.yaw = yaw;
+
+            if (!check_predictive_safety(candidate)) {
+                trigger_motion_fault("Predictive safety check failed during execution.");
+                return;
+            }
+            command_msg = candidate;
+            publish_tcp_command(command_msg);
+            if(motion_fault) return;
+
+            if (finished) {
+            executing = false;
+            settling = true;
+            within_tolerance = false;
+            settling_start_time = nh->now();
+
+            RCLCPP_INFO(nh->get_logger(), "Interpolation completed. Waiting for convergence...");
+        }
+        }
+        else if (settling) {
+            double settling_elapsed = (nh->now() - settling_start_time).seconds();
+
+            if (is_target_reached()) {
+                if (!within_tolerance) {
+                    within_tolerance = true;
+                    tolerance_start_time = nh->now();
+                }
+
+                if ((nh->now() - tolerance_start_time).seconds() >= SETTLING_DURATION) {
+                    settling = false;
+                    completed_hold = true;
+                    within_tolerance = false;
+
+                    RCLCPP_INFO(nh->get_logger(), "Target reached. Position error: %.6f m, orientation error: %.6f rad", calculate_position_error(), calculate_orientation_error());
+                }
+            } else {
+                within_tolerance = false;
+            }
+
+            if (settling && settling_elapsed >= SETTLING_TIMEOUT) {
+                RCLCPP_ERROR(nh->get_logger(), "Motion timeout. Position error: %.6f m, orientation error: %.6f rad", calculate_position_error(), calculate_orientation_error());
+                trigger_motion_fault("Target convergence timeout.");
+                return;
+            }
+
+            if (settling) {
+                if (!check_predictive_safety(command_msg)) {
+                    trigger_motion_fault("Predictive safety check failed during settling.");
+                    return;
+                }
+                publish_tcp_command(command_msg);
+            if(motion_fault) return;
+            }
+        }
+        // Idle after convergence: safety timer streams the final TCP hold.
     }
 
 
@@ -1401,181 +1650,31 @@ public:
             RCLCPP_INFO(nh->get_logger(), "Joint states initialized successfully.");
         }
 
-        // Update kinematics using the latest joint measurements
-        svd_valid = false;
-        dls_valid = false;
-
-        if (update_kinematics()) {
-            verify_forward_kinematics();
-
-            if (analyze_jacobian()) {
-                monitor_singularity();
-            }
-        }
-
+        // Only store the measured sample. Timer/action performs FK and SVD.
+        joint_header_ = msg->header;
+        ++joint_generation_;
     }
 
 
     // ── pose callback (runs at whatever rate /cartesian_position/pose/end_effector
     //    publishes, measured ~200 Hz — trajectory timing does not depend on this) ──
-    void callback_pose(const lwr_controllers::msg::PoseRPYStamped::ConstSharedPtr  pose_msg) {
-
-        // Update current EE state
-        ee_x = pose_msg->pose.position.x;
-        ee_y = pose_msg->pose.position.y;
-        ee_z = pose_msg->pose.position.z;
-        ee_roll = pose_msg->pose.orientation.roll;
-        ee_pitch = pose_msg->pose.orientation.pitch;
-        ee_yaw = pose_msg->pose.orientation.yaw;
-
-        if (!std::isfinite(ee_x) || !std::isfinite(ee_y) || !std::isfinite(ee_z) ||
-            !std::isfinite(ee_roll) || !std::isfinite(ee_pitch) || !std::isfinite(ee_yaw)) {
-            pose_initialized = false;
-            if (executing || settling || action_pending) trigger_motion_fault("Invalid EE feedback.");
+    // Optional external pose subscription: store only; never execute motion here.
+    void callback_pose(const lwr_controllers::msg::PoseRPYStamped::ConstSharedPtr pose_msg) {
+        const auto& p = pose_msg->pose;
+        const Eigen::Vector3d xyz(p.position.x, p.position.y, p.position.z);
+        const Eigen::Vector3d rpy(p.orientation.roll, p.orientation.pitch, p.orientation.yaw);
+        if (!xyz.allFinite() || !rpy.allFinite()) {
+            external_pose_valid_ = false;
+            RCLCPP_WARN_THROTTLE(nh->get_logger(), *nh->get_clock(), 1000,
+                "Invalid external flange pose; diagnostic sample ignored.");
             return;
         }
+        external_position_ = xyz;
+        external_rotation_ = Eigen::Quaterniond(rpy_to_rotation(rpy.x(), rpy.y(), rpy.z())).normalized();
+        external_header_ = pose_msg->header;
         last_pose_time = std::chrono::steady_clock::now();
-
-        publish_tooltip_pose(pose_msg->header);
-        // ── initialise command_msg once with the robot's starting pose ────────
-        if (!pose_initialized) {
-            command_msg.id                = 0;   // 0 = full pose (pos + orient)
-            command_msg.position.x        = ee_x;
-            command_msg.position.y        = ee_y;
-            command_msg.position.z        = ee_z;
-            command_msg.orientation.roll  = ee_roll;
-            command_msg.orientation.pitch = ee_pitch;
-            command_msg.orientation.yaw   = ee_yaw;
-            pose_initialized = true;
-            RCLCPP_INFO(nh->get_logger(), "[smooth_traj_node] Pose initialised. "
-                     "Waiting for /ee_action ...");
-        }
-
-        if (motion_fault) return;
-
-        if (executing || settling || action_pending) {
-            if (!check_motion_safety()) {
-                if (action_pending && !executing && !settling) {
-                    action_pending = false;
-                    RCLCPP_WARN(nh->get_logger(), "Action rejected: safety state changed before execution.");
-                } else {
-                    trigger_motion_fault("Motion safety check failed.");
-                }
-                return;
-            }
-        }
-
-        // ── start executing when a new action has been latched ────────────────
-        if (action_pending) {
-            Eigen::Isometry3d T_BG_current =
-                get_current_tcp_pose();
-
-            Eigen::Vector3d p_start(xs, ys, zs);
-
-            Eigen::Quaterniond q_current(
-                T_BG_current.linear()
-            );
-            if (std::chrono::duration<double>(SteadyClock::now() - validated_at).count() > 0.2 ||
-                (joint_positions - validated_start_joints).cwiseAbs().maxCoeff() > 0.002 ||
-                joint_velocities.cwiseAbs().maxCoeff() > PREFLIGHT_MAX_START_SPEED ||
-                (T_BG_current.translation() - p_start).norm()
-                > 0.001 || q_current.normalized().angularDistance(q_start)> 0.01) 
-                {
-                action_pending = false;
-                RCLCPP_WARN(nh->get_logger(), "Action rejected: initial state changed after preflight.");
-                return;
-            }
-            action_pending  = false;
-            completed_hold  = false;
-            executing       = true;
-            step_start_time = nh->now();
-            RCLCPP_INFO(nh->get_logger(), "[smooth_traj_node] Executing step (T=%.2f s) ...", T);
-        }
-
-        // ── interpolate and publish ───────────────────────────────────────────
-        // Timing is driven by elapsed wall-clock time, not by counting pose
-        // callbacks — the previous per-callback counter silently assumed the
-        // pose topic publishes at exactly SubSteps (100 Hz); it actually runs
-        // at ~200 Hz here, so T no longer mapped to any predictable real
-        // duration. This also removes the old in-callback rclcpp::Rate::sleep(),
-        // which blocked the subscriber callback itself and caused the queue
-        // to back up/drop messages under rate mismatch.
-        if (executing) {
-            double elapsed = (nh->now() - step_start_time).seconds();
-            double Rho      = elapsed / T;
-            bool   finished  = Rho >= 1.0;
-            Rho = std::min(std::max(Rho, 0.0), 1.0);
-
-            // Same 5th-order polynomial timing law as smooth_traj.h, now
-            // parameterised directly by time fraction Rho instead of a step
-            // count, and shared by both position and the orientation slerp.
-            double Sigma = 10.0*std::pow(Rho,3) - 15.0*std::pow(Rho,4) + 6.0*std::pow(Rho,5);
-
-            KDL::Frame frame = trajectory_frame(Sigma);
-            lwr_controllers::msg::PoseRPY candidate;
-            candidate.id = 0;
-            candidate.position.x = frame.p.x();
-            candidate.position.y = frame.p.y();
-            candidate.position.z = frame.p.z();
-            double roll, pitch, yaw;
-            frame.M.GetRPY(roll, pitch, yaw);
-            candidate.orientation.roll = roll;
-            candidate.orientation.pitch = pitch;
-            candidate.orientation.yaw = yaw;
-
-            if (!check_predictive_safety(candidate)) {
-                trigger_motion_fault("Predictive safety check failed during execution.");
-                return;
-            }
-            command_msg = candidate;
-            publish_tcp_command(command_msg);
-            if(motion_fault) return;
-
-            if (finished) {
-            executing = false;
-            settling = true;
-            within_tolerance = false;
-            settling_start_time = nh->now();
-
-            RCLCPP_INFO(nh->get_logger(), "Interpolation completed. Waiting for convergence...");
-        }
-        }
-        else if (settling) {
-            double settling_elapsed = (nh->now() - settling_start_time).seconds();
-
-            if (is_target_reached()) {
-                if (!within_tolerance) {
-                    within_tolerance = true;
-                    tolerance_start_time = nh->now();
-                }
-
-                if ((nh->now() - tolerance_start_time).seconds() >= SETTLING_DURATION) {
-                    settling = false;
-                    completed_hold = true;
-                    within_tolerance = false;
-
-                    RCLCPP_INFO(nh->get_logger(), "Target reached. Position error: %.6f m, orientation error: %.6f rad", calculate_position_error(), calculate_orientation_error());
-                }
-            } else {
-                within_tolerance = false;
-            }
-
-            if (settling && settling_elapsed >= SETTLING_TIMEOUT) {
-                RCLCPP_ERROR(nh->get_logger(), "Motion timeout. Position error: %.6f m, orientation error: %.6f rad", calculate_position_error(), calculate_orientation_error());
-                trigger_motion_fault("Target convergence timeout.");
-                return;
-            }
-
-            if (settling) {
-                if (!check_predictive_safety(command_msg)) {
-                    trigger_motion_fault("Predictive safety check failed during settling.");
-                    return;
-                }
-                publish_tcp_command(command_msg);
-            if(motion_fault) return;
-            }
-        }
-        // Idle after convergence: safety timer streams the final TCP hold.
+        external_pose_valid_ = external_rotation_.coeffs().allFinite();
+        ++external_generation_;
     }
 };
 
