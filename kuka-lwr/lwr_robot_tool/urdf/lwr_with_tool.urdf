@@ -418,49 +418,40 @@
     <xacro:kuka_lwr_ros2_control name="lwr"/>
   </xacro:if>
   <!-- Create a fixed joint with a parameterized name. -->
+  <!-- Static CAD gripper and CAD-derived TCP; simulation only. -->
   <joint name="tool_joint" type="fixed">
-    <!-- The parent link must be read from the robot model it is attached to. -->
     <parent link="lwr_7_link"/>
     <child link="tool"/>
-    <!-- The tool is directly attached to the flange. -->
-    <origin rpy="0 0 0" xyz="0 0 0.0275"/>
+    <origin xyz="0 0 0" rpy="0 0 0"/>
   </joint>
   <link name="tool">
-    <visual>
+    <visual name="gripper_tool_visual">
+      <origin xyz="0.051737 0.0485 0.124" rpy="3.14159265359 0 -1.57079632679"/>
       <geometry>
-        <cylinder length="0.11" radius="0.01"/>
+        <mesh filename="package://lwr_robot_tool/meshes/gripper_tooltip.STL" scale="0.001 0.001 0.001"/>
       </geometry>
+      <material name="GripperGrey"><color rgba="0.65 0.65 0.65 1.0"/></material>
     </visual>
-    <collision>
+    <collision name="gripper_tool_collision">
+      <origin xyz="0.051737 0.0485 0.124" rpy="3.14159265359 0 -1.57079632679"/>
       <geometry>
-        <cylinder length="0.11" radius="0.01"/>
+        <mesh filename="package://lwr_robot_tool/meshes/gripper_tooltip.STL" scale="0.001 0.001 0.001"/>
       </geometry>
     </collision>
   </link>
+  <!-- Legacy frame retained; no geometry. -->
   <joint name="ee_tool_joint" type="fixed">
-    <!-- The parent link must be read from the robot model it is attached to. -->
     <parent link="tool"/>
     <child link="tool_ee"/>
-    <!-- The tool is directly attached to the flange. -->
-    <origin rpy="0 0 0" xyz="0 0 0.055"/>
+    <origin xyz="0 0 0.055" rpy="0 0 0"/>
   </joint>
-  <link name="tool_ee">
-    <visual>
-      <geometry>
-        <cylinder length="0.11" radius="0.005"/>
-      </geometry>
-    </visual>
-    <collision>
-      <geometry>
-        <cylinder length="0.01" radius="0.005"/>
-      </geometry>
-    </collision>
-  </link>
-  <!-- TCP frame -->
+  <link name="tool_ee"/>
+  <!-- TCP +Z points along the gripper shaft (-Y in flange coordinates).
+       Parent is tool, not tool_ee: no additional 55 mm offset. -->
   <joint name="tcp_joint" type="fixed">
-    <origin rpy="0 0 0" xyz="0 0 0.116"/>
-    <parent link="tool_ee"/>
+    <parent link="tool"/>
     <child link="tcp"/>
+    <origin xyz="0 -0.4115 0.098" rpy="1.5707963267948966 -1.5707963267948966 0"/>
   </joint>
   <link name="tcp"/>
   <!-- define the ur5's position and orientation in the world coordinate system -->

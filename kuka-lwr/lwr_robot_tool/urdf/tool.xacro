@@ -1,53 +1,41 @@
 <?xml version="1.0" encoding="utf-8"?>
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro">
-  <!-- Here we define the 2 parameters of the macro -->
   <xacro:macro name="tool" params="prefix connected_to">
-    <!-- Create a fixed joint with a parameterized name. -->
+    <!-- Static CAD gripper and CAD-derived TCP; simulation only. -->
     <joint name="${prefix}tool_joint" type="fixed">
-      <!-- The parent link must be read from the robot model it is attached to. -->
       <parent link="${connected_to}"/>
       <child link="${prefix}tool"/>
-      <!-- The tool is directly attached to the flange. -->
-      <origin rpy="0 0 0" xyz="0 0 0"/>
+      <origin xyz="0 0 0" rpy="0 0 0"/>
     </joint>
     <link name="${prefix}tool">
-      <visual>
+      <visual name="${prefix}gripper_tool_visual">
+        <origin xyz="0.051737 0.0485 0.124" rpy="3.14159265359 0 -1.57079632679"/>
         <geometry>
-		<cylinder radius="0.02" length="0.11"/>
-	</geometry>
+          <mesh filename="package://lwr_robot_tool/meshes/gripper_tooltip.STL" scale="0.001 0.001 0.001"/>
+        </geometry>
+        <material name="${prefix}GripperGrey"><color rgba="0.65 0.65 0.65 1.0"/></material>
       </visual>
-      <collision>
+      <collision name="${prefix}gripper_tool_collision">
+        <origin xyz="0.051737 0.0485 0.124" rpy="3.14159265359 0 -1.57079632679"/>
         <geometry>
-		<cylinder radius="0.02" length="0.11"/>
-	</geometry>
+          <mesh filename="package://lwr_robot_tool/meshes/gripper_tooltip.STL" scale="0.001 0.001 0.001"/>
+        </geometry>
       </collision>
     </link>
-    <joint name="ee_tool_joint" type="fixed">
-      <!-- The parent link must be read from the robot model it is attached to. -->
+    <!-- Legacy frame retained; no geometry. -->
+    <joint name="${prefix}ee_tool_joint" type="fixed">
       <parent link="${prefix}tool"/>
-      <child link="tool_ee"/>
-      <!-- The tool is directly attached to the flange. -->
-      <origin rpy="0 0 0" xyz="0 0 0"/>
+      <child link="${prefix}tool_ee"/>
+      <origin xyz="0 0 0.055" rpy="0 0 0"/>
     </joint>
-    <link name="tool_ee">
-      <visual>
-        <geometry>
-		<cylinder radius="0.01" length="0.2"/>
-	</geometry>
-      </visual>
-      <collision>
-        <geometry>
-		<cylinder radius="0.01" length="0.2"/>
-	</geometry>
-      </collision>
-    </link>
-    <!-- TCP frame -->
+    <link name="${prefix}tool_ee"/>
+    <!-- TCP +Z points along the gripper shaft (-Y in flange coordinates).
+         Parent is tool, not tool_ee: no additional 55 mm offset. -->
     <joint name="${prefix}tcp_joint" type="fixed">
-      <origin xyz="0 0 0.116" rpy="0 0 0"/>
-      <parent link="tool_ee"/>
+      <parent link="${prefix}tool"/>
       <child link="${prefix}tcp"/>
+      <origin xyz="0 -0.4115 0.098" rpy="1.5707963267948966 -1.5707963267948966 0"/>
     </joint>
     <link name="${prefix}tcp"/>
-
   </xacro:macro>
 </robot>
