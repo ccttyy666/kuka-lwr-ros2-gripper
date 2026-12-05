@@ -69,4 +69,7 @@
       Info...
     </description>
   </class>
+  <class name="lwr_controllers/TcpInverseKinematics" type="lwr_controllers::TcpInverseKinematics" base_class_type="controller_interface::ControllerInterface">
+    <description>Experimental Gazebo TCP closed-loop inverse kinematics</description>
+  </class>
 </library>

@@ -17,6 +17,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
 add_library(${PROJECT_NAME}_plugins SHARED
   src/joint_impedance_controller.cpp src/inverse_dynamics_controller.cpp
   src/computed_torque_controller.cpp src/one_task_inverse_kinematics.cpp
+  src/tcp_inverse_kinematics.cpp
   src/multi_task_priority_inverse_kinematics.cpp src/multi_task_priority_inverse_dynamics.cpp
   src/minimum_effort_inverse_dynamics.cpp src/backstepping_controller.cpp
   src/dynamic_sliding_mode_controller.cpp src/dynamic_sliding_mode_controller_task_space.cpp
