@@ -83,6 +83,9 @@
  */
 
 #include "rclcpp/rclcpp.hpp"
+#include <ament_index_cpp/get_package_share_directory.hpp>
+#include <cstdlib>
+#include <fstream>
 #include "std_msgs/msg/float64.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "std_msgs/msg/bool.hpp"
@@ -144,15 +147,60 @@ private:
 
 
     // Flange -> Gripper TCP translation [m]
-    const Eigen::Vector3d p_FG{0.0, -0.4115, 0.098};
+    Eigen::Vector3d p_FG{0.0, -0.4115, 0.098};
 
     // Flange -> Gripper TCP orientation
-    const Eigen::Matrix3d R_FG =
+    Eigen::Matrix3d R_FG =
         (Eigen::Matrix3d() <<
             0.0, -1.0,  0.0,
             0.0,  0.0, -1.0,
             1.0,  0.0,  0.0
         ).finished();
+
+    bool hardware_mode_=false;
+    double hardware_joint_cap_=0.5;
+    std::vector<double> hardware_lo_,hardware_hi_;
+    void load_tcp_profile() {
+        const auto deployment=nh->declare_parameter<std::string>("deployment_mode","simulation");
+        if(deployment!="simulation"&&deployment!="hardware") throw std::runtime_error("Invalid deployment_mode");
+        hardware_mode_=deployment=="hardware";
+        const bool authorized=nh->declare_parameter<bool>("hardware_motion_enabled",false);
+        if(nh->get_parameter("use_sim_time").as_bool()==hardware_mode_ || (hardware_mode_&&!authorized))
+            throw std::runtime_error("Smooth trajectory profile/clock mismatch or hardware motion disabled");
+        const std::vector<double> sim_p{p_FG(0),p_FG(1),p_FG(2)};
+        std::vector<double> sim_R;for(int i=0;i<3;++i)for(int j=0;j<3;++j)sim_R.push_back(R_FG(i,j));
+        const auto p=nh->declare_parameter<std::vector<double>>("tcp_translation",hardware_mode_?std::vector<double>{}:sim_p);
+        const auto R=nh->declare_parameter<std::vector<double>>("tcp_rotation_matrix",hardware_mode_?std::vector<double>{}:sim_R);
+        if(p.size()!=3||R.size()!=9)throw std::runtime_error("Invalid TCP calibration dimensions");
+        for(int i=0;i<3;++i){p_FG(i)=p[i];for(int j=0;j<3;++j) R_FG(i,j)=R[3*i+j];}
+        if(!p_FG.allFinite()||!R_FG.allFinite()||!(R_FG.transpose()*R_FG).isApprox(Eigen::Matrix3d::Identity(),1e-8)||std::abs(R_FG.determinant()-1)>1e-8)
+            throw std::runtime_error("Invalid TCP calibration");
+        auto positive=[&](const char* key,double fallback){const double v=nh->declare_parameter<double>(key,hardware_mode_?std::numeric_limits<double>::quiet_NaN():fallback);if(!std::isfinite(v)||v<=0.)throw std::runtime_error(std::string("Invalid trajectory parameter: ")+key);return v;};
+        TIME_SCALE=positive("time_scale",3.0);
+        MIN_DURATION=positive("min_duration",0.5);
+        MAX_LINEAR_SPEED=positive("max_linear_velocity",0.05);
+        MAX_ANGULAR_SPEED=positive("max_angular_velocity",0.3);
+        MAX_LINEAR_ACC=positive("max_linear_acceleration",0.1);
+        MAX_ANGULAR_ACC=positive("max_angular_acceleration",0.5);
+        MAX_LINEAR_STEP=positive("max_linear_step",0.3);
+        MAX_ANGULAR_STEP=positive("max_angular_step",0.3);
+        POSITION_TOLERANCE=positive("position_tolerance",0.001);
+        ORIENTATION_TOLERANCE=positive("orientation_tolerance",0.01);
+        SETTLING_TIMEOUT=positive("settling_timeout",10.0);
+        SETTLING_DURATION=positive("settling_duration",0.1);
+        JOINT_LIMIT_MARGIN=positive("joint_limit_margin",0.174532925);
+        JOINT_STATE_TIMEOUT=positive("joint_state_timeout",20);
+        POSE_TIMEOUT=positive("pose_timeout",0.2);
+        SIGMA_WARNING=positive("sigma_warning",0.1);
+        SIGMA_CRITICAL=positive("sigma_critical",0.01);
+        LAMBDA_MIN=positive("lambda_min",0.01);
+        LAMBDA_MAX=positive("lambda_max",0.3);
+        hardware_joint_cap_=positive("max_joint_velocity",0.5);
+        hardware_lo_=nh->declare_parameter<std::vector<double>>("joint_lower_limits",std::vector<double>{});
+        hardware_hi_=nh->declare_parameter<std::vector<double>>("joint_upper_limits",std::vector<double>{});
+        if(SIGMA_CRITICAL>=SIGMA_WARNING||LAMBDA_MIN>LAMBDA_MAX) throw std::runtime_error("Invalid DLS parameters");
+        if(hardware_mode_&&(hardware_lo_.size()!=7||hardware_hi_.size()!=7||hardware_joint_cap_>0.5))throw std::runtime_error("Invalid hardware joint envelope");
+    }
 
     Eigen::Isometry3d get_flange_to_tcp() const
     {
@@ -267,10 +315,10 @@ private:
 
 
     // Goal tolerance and settling timeout
-    static constexpr double POSITION_TOLERANCE = 0.001;    // m
-    static constexpr double ORIENTATION_TOLERANCE = 0.01;  // rad
-    static constexpr double SETTLING_TIMEOUT = 10.0;         // s
-    static constexpr double SETTLING_DURATION = 0.1;        // s
+    double POSITION_TOLERANCE = 0.001;    // m
+    double ORIENTATION_TOLERANCE = 0.01;  // rad
+    double SETTLING_TIMEOUT = 10.0;         // s
+    double SETTLING_DURATION = 0.1;        // s
 
     bool motion_fault = false;
     bool within_tolerance = false;
@@ -299,20 +347,20 @@ private:
     // Trajectory parameters
     double T = 1.0;
 
-    static constexpr double TIME_SCALE = 8.0; //this para enlongs the traj during time 
+    double TIME_SCALE = 3.0; //this para enlongs the traj during time 
 
-    static constexpr double MIN_DURATION = 0.5;       // s
-    static constexpr double MAX_LINEAR_SPEED = 0.05;  // m/s
-    static constexpr double MAX_ANGULAR_SPEED = 0.3;  // rad/s
-    static constexpr double MAX_LINEAR_ACC = 0.1;    // m/s^2
-    static constexpr double MAX_ANGULAR_ACC = 0.5;   // rad/s^2
+    double MIN_DURATION = 0.5;       // s
+    double MAX_LINEAR_SPEED = 0.2;  // m/s
+    double MAX_ANGULAR_SPEED = 0.8;  // rad/s
+    double MAX_LINEAR_ACC = 0.1;    // m/s^2
+    double MAX_ANGULAR_ACC = 0.5;   // rad/s^2
 
     // ── safety limits ────────────────────────────────────────────────────────
     // Edit these two values to change the per-step safety thresholds.
     // The incoming /ee_action is silently clamped to these magnitudes;
     // direction is preserved.
-    static constexpr double MAX_LINEAR_STEP  = 0.3;  // [m]   max translation magnitude per step
-    static constexpr double MAX_ANGULAR_STEP = 0.3;  // [rad] max rotation magnitude per step
+    double MAX_LINEAR_STEP = 0.5;  // [m]   max translation magnitude per step
+    double MAX_ANGULAR_STEP = 0.5;  // [rad] max rotation magnitude per step
     // static constexpr double MAX_LINEAR_STEP  = 0.05;  // [m]   max translation magnitude per step
     // static constexpr double MAX_ANGULAR_STEP = 0.10;  // [rad] max rotation magnitude per step
 
@@ -487,6 +535,9 @@ private:
             throw std::runtime_error("robot_description is empty.");
         }
 
+        const bool real_model=(robot_description.find("lwr_hw/LWRSystemHardware")!=std::string::npos || robot_description.find("lwr_hw/LWRHWFRI")!=std::string::npos);
+        const bool gazebo_model=robot_description.find("lwr_hw/LWRHWGazebo")!=std::string::npos;
+        if((hardware_mode_&&(!real_model||gazebo_model))||(!hardware_mode_&&real_model)) throw std::runtime_error("Robot model/profile mismatch");
         urdf::Model model;
         if (!model.initString(robot_description)) {
             throw std::runtime_error("Failed to parse robot_description.");
@@ -510,6 +561,11 @@ private:
 
             // RCLCPP_INFO(nh->get_logger(), "%s: lower=%.4f rad, upper=%.4f rad, velocity=%.4f rad/s", joint_names[i].c_str(), joint_lower_limits(i), joint_upper_limits(i), joint_velocity_limits(i));
         
+            if(hardware_mode_) {
+                if(!std::isfinite(hardware_lo_[i])||!std::isfinite(hardware_hi_[i])||hardware_lo_[i]<joint_lower_limits(i)||hardware_hi_[i]>joint_upper_limits(i)) throw std::runtime_error("Invalid hardware joint bounds");
+                joint_lower_limits(i)=hardware_lo_[i];joint_upper_limits(i)=hardware_hi_[i];
+                joint_velocity_limits(i)=std::min(joint_velocity_limits(i),hardware_joint_cap_);
+            }
             // Calculate safe joint limits
             joint_safe_lower_limits(i) = joint_lower_limits(i) + JOINT_LIMIT_MARGIN;
             joint_safe_upper_limits(i) = joint_upper_limits(i) - JOINT_LIMIT_MARGIN;
@@ -526,10 +582,10 @@ private:
     }
 
     // Joint safety parameters
-    static constexpr double JOINT_LIMIT_MARGIN = 0.174532925; // 10 deg
+    double JOINT_LIMIT_MARGIN = 0.174532925; // 10 deg
     // Feedback safety parameters
-    static constexpr double JOINT_STATE_TIMEOUT = 0.2; // s
-    static constexpr double POSE_TIMEOUT = 0.2;        // s
+    double JOINT_STATE_TIMEOUT = 20; // s
+    double POSE_TIMEOUT = 20;        // s
 
     std::chrono::steady_clock::time_point last_pose_time;
 
@@ -588,6 +644,7 @@ private:
 
         for (size_t i = 0; i < NUM_JOINTS; ++i) {
             double q = joint_positions(i);
+            if(hardware_mode_&&(!std::isfinite(joint_velocities(i))||std::abs(joint_velocities(i))>joint_velocity_limits(i))) return false;
 
             if (!std::isfinite(q) || q < joint_safe_lower_limits(i) || q > joint_safe_upper_limits(i)) {
                 RCLCPP_WARN_THROTTLE(nh->get_logger(), *nh->get_clock(), 1000, "Joint limit warning: %s, q=%.4f rad, safe range=[%.4f, %.4f] rad", joint_names[i].c_str(), q, joint_safe_lower_limits(i), joint_safe_upper_limits(i));
@@ -729,8 +786,8 @@ private:
     bool svd_valid = false;
 
     // Singularity thresholds
-    static constexpr double SIGMA_WARNING = 0.1;
-    static constexpr double SIGMA_CRITICAL = 0.01;
+    double SIGMA_WARNING = 0.1;
+    double SIGMA_CRITICAL = 0.01;
     static constexpr double SVD_EPSILON = 1e-8;
 
     // Analyze Jacobian and calculate adaptive DLS pseudoinverse
@@ -791,8 +848,8 @@ private:
     }
 
     // Adaptive DLS parameters
-    static constexpr double LAMBDA_MIN = 0.01;
-    static constexpr double LAMBDA_MAX = 0.3;
+    double LAMBDA_MIN = 0.01;
+    double LAMBDA_MAX = 0.3;
 
     double damping_lambda = LAMBDA_MIN;
 
@@ -1096,10 +1153,7 @@ public:
     rclcpp::Node::SharedPtr node() { return nh; }
 
     SmoothTrajNode() {
-
-        if(!nh->get_parameter("use_sim_time").as_bool() ||
-           !nh->declare_parameter<bool>("confirm_gazebo_only",true))
-            throw std::runtime_error("TCP smooth_traj requires isolated Gazebo: use_sim_time:=true and confirm_gazebo_only:=true");
+        load_tcp_profile();
         load_joint_limits();
         initialize_kinematics();
 
@@ -1159,6 +1213,10 @@ public:
         capture_start_pose();
         Eigen::Matrix3d R_cur = q_start.toRotationMatrix();
 
+        if(hardware_mode_ && (Eigen::Vector3d(msg->linear.x,msg->linear.y,msg->linear.z).norm()>MAX_LINEAR_STEP ||
+            Eigen::Vector3d(msg->angular.x,msg->angular.y,msg->angular.z).norm()>MAX_ANGULAR_STEP)) {
+            RCLCPP_WARN(nh->get_logger(),"Hardware action exceeds configured step bounds");return;
+        }
         // ── Safety clamping ───────────────────────────────────────────────────
         // Linear: preserve direction, clamp magnitude to MAX_LINEAR_STEP
         Eigen::Vector3d dp_base(msg->linear.x, msg->linear.y, msg->linear.z);
@@ -1521,23 +1579,32 @@ public:
     }
 };
 
-int main(int argc, char **argv) {
-    std::vector<std::string> args(argv, argv + argc);
-
-    // Load default configuration if no parameter file is specified
-    if (std::find(args.begin(), args.end(), "--params-file") == args.end()) {
-        args.insert(args.end(), {"--ros-args", "--params-file", "/home/tingyu/tissue_retraction_ws/src/kuka-lwr-ros2/gripper_trajectory/config/robot_description.yaml"});
+int main(int argc, char **argv)
+{
+    try {
+        std::vector<std::string> args(argv,argv+argc);
+        if(std::find(args.begin(),args.end(),"--params-file")==args.end()) {
+            bool real_requested=false;
+            for(const auto& arg:args) {
+                if(arg=="use_sim_time:=false") real_requested=true;
+                else if(arg=="use_sim_time:=true") real_requested=false;
+            }
+            std::string yaml=ament_index_cpp::get_package_share_directory("gripper_trajectory")+"/config/robot_description.yaml";
+            if(real_requested) {
+                const char* home=std::getenv("HOME");
+                if(!home) throw std::runtime_error("HOME not set");
+                yaml=std::string(home)+"/.config/lwr_tcp/generated/smooth_traj_real.yaml";
+                if(!std::ifstream(yaml).good()) throw std::runtime_error("Complete the one-time TCP setup first");
+            }
+            const auto pos=std::find(args.begin(),args.end(),"--ros-args");
+            if(pos!=args.end()) args.insert(pos+1,{"--params-file",yaml});
+            else args.insert(args.begin()+1,{"--ros-args","--params-file",yaml,"--"});
+        }
+        std::vector<const char*> av;for(const auto& a:args) av.push_back(a.c_str());av.push_back(nullptr);
+        rclcpp::init(static_cast<int>(args.size()),av.data());
+        SmoothTrajNode node;rclcpp::spin(node.node());rclcpp::shutdown();return 0;
+    } catch(const std::exception& e) {
+        RCLCPP_FATAL(rclcpp::get_logger("smooth_traj_node"),"%s",e.what());
+        if(rclcpp::ok())rclcpp::shutdown();return 1;
     }
-
-    std::vector<const char*> ros_args;
-    for (const auto& arg : args) {
-        ros_args.push_back(arg.c_str());
-    }
-
-    rclcpp::init(static_cast<int>(ros_args.size()), ros_args.data());
-
-    SmoothTrajNode node;
-    rclcpp::spin(node.node());
-    rclcpp::shutdown();
-    return 0;
 }

@@ -60,6 +60,7 @@ ament_target_dependencies(pose_init
 )
 
 ament_target_dependencies(smooth_traj
+  ament_index_cpp
   rclcpp
   geometry_msgs
   lwr_controllers
