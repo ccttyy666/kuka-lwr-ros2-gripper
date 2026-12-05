@@ -24,6 +24,8 @@
       type: lwr_controllers/ComputedTorqueController
     one_task_inverse_kinematics:
       type: lwr_controllers/OneTaskInverseKinematics
+    tcp_inverse_kinematics:
+      type: lwr_controllers/TcpInverseKinematics
     cartesian_impedance_controller:
       type: lwr_controllers/CartesianImpedanceController
     multi_task_priority_inverse_kinematics:
@@ -443,3 +445,19 @@
       d: 5
       i_clamp_min: -0.3
       i_clamp_max: 0.3
+
+# Experimental simulation-only TCP controller. Do not use on physical hardware.
+# Generic TCP controller: no pedal/teleop-specific inputs.
+/lwr/tcp_inverse_kinematics:
+  ros__parameters:
+    use_sim_time: true
+    root_name: lwr_base_link
+    tip_name: lwr_7_link
+    tcp_translation: [0.0, -0.4115, 0.098]
+    tcp_rotation_matrix: [0.0, -1.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0]
+    tcp_position_gain: 6.0
+    tcp_orientation_gain: 4.0
+    tcp_position_weight: 2.0
+    command_timeout: 0.15
+    feedforward_linear_cap: 0.08
+    feedforward_angular_cap: 0.20
