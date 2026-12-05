@@ -38,6 +38,9 @@ def launch_setup(context):
         raise RuntimeError('Free motion requires confirm_gazebo_only:=true. Isolate Gazebo from hardware first.')
     # ROS time is only a configuration guard: it cannot establish that the
     # downstream controller is connected to simulation rather than hardware.
+    shared_tcp_config = os.path.join(share, 'config', 'teleop_planner.yaml')
+    if not os.path.isfile(shared_tcp_config):
+        raise RuntimeError(f'Required shared TCP configuration unavailable: {shared_tcp_config}')
     profile_files = []
     if profile == 'free':
         path = os.path.join(share, 'config', 'teleop_free.yaml')
@@ -85,7 +88,7 @@ def launch_setup(context):
         package=PACKAGE, executable='omega_kuka_mapping',
         name='omega_kuka_mapping', output='screen',
         prefix=['xterm -T "Omega KUKA Mapping - R: Rotation Lock" -e'],
-        parameters=profile_files + [{'use_sim_time': sim_time, 'free_mode': profile == 'free'}],
+        parameters=[shared_tcp_config] + profile_files + [{'use_sim_time': sim_time, 'free_mode': profile == 'free'}],
         condition=IfCondition(LaunchConfiguration('start_mapping')),
     )
 

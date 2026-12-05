@@ -1,7 +1,7 @@
 /*
  * teleop_planner.cpp -- online Cartesian reference generator for Omega7 / LWR.
  * Simulation prototype, NOT a safety-rated controller.
- * Input target and feedback are flange poses in lwr_base_link.
+ * Input target is TCP; measured feedback is flange, both in lwr_base_link.
  * Planning is performed at the calibrated gripper TCP; output is flange PoseRPY.
  * Default: Fast profile, preview only. Explicit publish_robot_commands=true
  * enables command output. Free mode is an opt-in simulation-only direct pose
@@ -10,7 +10,7 @@
  * Run only one command source for the inverse kinematics controller.
  *
  * INPUTS:
- *   /teleop/target_pose                         PoseStamped (desired flange)
+ *   /teleop/target_tcp_pose                         PoseStamped (desired TCP)
  *   /teleop/enabled, /teleop/clutch             Bool (independent heartbeats)
  *   /cartesian_position/pose/end_effector      PoseRPYStamped (actual flange)
  *   /lwr/joint_states                          JointState (q and q_dot)
@@ -131,8 +131,8 @@ public:
         tip_ = declare_parameter<std::string>("tip_name","lwr_7_link");
         // Preview mode is the default: no downstream motion publisher exists.
         // Explicit opt-in is intended only for controlled Gazebo testing.
-        send_commands_ = declare_parameter<bool>("publish_robot_commands",true);
-        // Fast remains the default. Free publishes the mapped flange target
+        send_commands_ = declare_parameter<bool>("publish_robot_commands",false);
+        // Fast remains the default. Free publishes the mapped TCP target after conversion to flange
         // without active-motion interpolation, while keeping the state machine.
         // Operator confirmation and ROS simulation time are only configuration
         // guards; physically isolate the simulator from all hardware endpoints.
@@ -142,10 +142,10 @@ public:
             throw std::runtime_error("Free mode requires use_sim_time=true");
         if (free_mode_ && send_commands_ && !gazebo_confirmed)
             throw std::runtime_error("Free command output requires confirm_gazebo_only=true");
-        // Calibrated flange-to-gripper transformation from smooth_traj.cpp.
+        // CAD-derived flange-to-gripper transformation for this Gazebo tool.
         // The translation is expressed in the flange frame. The rotation
         // matrix is stored row-major in YAML (9 scalar entries).
-        const auto offset = declare_parameter<std::vector<double>>("tcp_translation",{-0.009121515,0.397611158,-0.243006116});
+        const auto offset = declare_parameter<std::vector<double>>("tcp_translation",{0.0,-0.4115,0.098});
         const auto rot = declare_parameter<std::vector<double>>("tcp_rotation_matrix",{0.,-1.,0.,0.,0.,-1.,1.,0.,0.});
         if (offset.size()!=3 || rot.size()!=9) throw std::runtime_error("Invalid TCP parameter dimensions");
         for(int i=0;i<3;++i) { T_FG_.translation()(i)=offset[i]; for(int j=0;j<3;++j) T_FG_.linear()(i,j)=rot[3*i+j]; }
@@ -162,7 +162,7 @@ public:
         // Depth one for streamed goals/signals: keep the latest queued sample.
         // The two Boolean signals are independent; both must be fresh and true
         // before tracking begins. SensorDataQoS accepts best-effort feedback.
-        target_sub_=create_subscription<Target>("/teleop/target_pose",1,[this](Target::SharedPtr m){targetCallback(*m);});
+        target_sub_=create_subscription<Target>("/teleop/target_tcp_pose",1,[this](Target::SharedPtr m){targetCallback(*m);});
         enable_sub_=create_subscription<Bool>("/teleop/enabled",1,[this](Bool::SharedPtr m){signalCallback(m->data,false);});
         clutch_sub_=create_subscription<Bool>("/teleop/clutch",1,[this](Bool::SharedPtr m){signalCallback(m->data,true);});
         pose_sub_=create_subscription<Feedback>("/cartesian_position/pose/end_effector",rclcpp::SensorDataQoS(),[this](Feedback::SharedPtr m){poseCallback(*m);});
@@ -216,8 +216,8 @@ private:
     // Receive times (not message header stamps). arm_time_ marks the most
     // recent accepted pedal edge; last_tick_ measures planner scheduling.
     Time pose_time_{},joint_time_{},target_time_{},enable_time_{},clutch_time_{},arm_time_{},last_tick_{};
-    // T_FG_: fixed calibration. actual_, target_, fk_, fault_hold_ are flange
-    // transforms in the base frame. reference_ is the planned TCP transform.
+    // T_FG_: fixed calibration. actual_, fk_, fault_hold_ are flange transforms.
+    // target_ and reference_ are TCP transforms in the base frame.
     // Keeping these conventions distinct prevents applying the offset twice.
     Pose T_FG_=Pose::Identity(),actual_=Pose::Identity(),target_=Pose::Identity(),reference_=Pose::Identity(),fault_hold_=Pose::Identity(),fk_=Pose::Identity();
     // Reference TCP linear/angular velocities expressed in base axes.
@@ -324,7 +324,7 @@ private:
         if(!pose_ok_)return;
         actual_.translation()=pos; actual_.linear()=rpy(r.roll,r.pitch,r.yaw); pose_time_=Clock::now();
     }
-    // Desired flange pose from omega_kuka_mapping. Rotation Lock is already
+    // Desired TCP pose from omega_kuka_mapping. Rotation Lock is already
     // applied upstream, so this node does not need its own keyboard input.
     // Reject a wrong frame, non-finite position or invalid quaternion.
     void targetCallback(const Target& m)
@@ -645,13 +645,13 @@ private:
                 return;
             }
         }
-        // Free ACTIVE is deliberately a direct flange-target reference, not
+        // Free ACTIVE is deliberately a direct TCP-target reference, not
         // the Fast trajectory generator with arbitrarily large numeric caps.
         // Keep the TCP representation for diagnostics and later stop handling.
         // The original target stream remains visible even if a candidate is
         // rejected. A valid next target can resume tracking automatically.
         if (free_mode_ && state_==State::ACTIVE) {
-            const Pose next=target_*T_FG_;
+            const Pose next=target_;
             const auto result=inspectFreeCandidate(next,reference_,dt);
             if (result==FreeCandidate::INVALID) {enterFault("Invalid Free target prediction");return;}
             if (result==FreeCandidate::REJECT) {
@@ -667,7 +667,7 @@ private:
             // No reference-velocity integration during direct tracking.
             // Measured TCP velocity is captured separately when stopping.
             v_.setZero(); w_.setZero();
-            publishPose(target_,reference_);
+            publishPose(reference_*T_FG_.inverse(),reference_);
             RCLCPP_INFO_THROTTLE(get_logger(),*get_clock(),1000,
                 "FREE DIRECT | sigma_min %.5f | lambda %.4f",sigma_,lambda_);
             return;
@@ -680,10 +680,15 @@ private:
         // error in TCP space, while checking the flange target separately.
         V3 vd=V3::Zero(),wd=V3::Zero();
         if(state_==State::ACTIVE){
-            if(!inside(target_.translation())||(target_.translation()-actual_.translation()).norm()>max_pe_||logR(target_.linear()*actual_.linear().transpose()).norm()>max_re_){enterFault("Target outside workspace or excessive target error");return;}
-            // Map the desired flange pose to the calibrated TCP. Planning
-            // limits below apply to this point; flange motion can differ.
-            const Pose goal=target_*T_FG_;
+            const Pose goal_flange = target_*T_FG_.inverse();
+            if(!goal_flange.matrix().allFinite()||!inside(goal_flange.translation())||
+               (goal_flange.translation()-actual_.translation()).norm()>max_pe_||
+               logR(goal_flange.linear()*actual_.linear().transpose()).norm()>max_re_){
+                enterFault("Target outside flange workspace or excessive flange target error");return;
+            }
+            // The mapping node now supplies the TCP goal directly.
+            // Do not multiply by T_FG_ again.
+            const Pose goal=target_;
             vd=desiredVelocity(goal.translation()-reference_.translation(),kp_,vmax_,amax_,ptol_);
             wd=desiredVelocity(logR(goal.linear()*reference_.linear().transpose()),kr_,wmax_,alphamax_,rtol_);
         }

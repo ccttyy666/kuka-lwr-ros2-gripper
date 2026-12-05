@@ -10,7 +10,7 @@ teleop_planner:
     tip_name: lwr_7_link
 
     # Preview mode: do not create the downstream robot-command publisher.
-    publish_robot_commands: true
+    publish_robot_commands: false
 
     # Online trajectory generator (Hz, gains in 1/s).
     planning_frequency: 100.0
@@ -53,7 +53,13 @@ teleop_planner:
     lambda_min: 0.01
     lambda_max: 0.3
 
-    # Fixed flange-to-gripper calibration from smooth_traj(2).cpp.
+    # CAD-derived flange-to-gripper transform (Gazebo geometry, not hardware calibration).
     # Translation in flange coordinates (m); rotation in row-major order.
-    tcp_translation: [-0.009121515, 0.397611158, -0.243006116]
+    tcp_translation: [0.0, -0.4115, 0.098]
+    tcp_rotation_matrix: [0.0, -1.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0]
+
+# Same transform used in mapping; launch loads this file for both nodes.
+omega_kuka_mapping:
+  ros__parameters:
+    tcp_translation: [0.0, -0.4115, 0.098]
     tcp_rotation_matrix: [0.0, -1.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0]

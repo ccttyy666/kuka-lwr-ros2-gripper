@@ -21,7 +21,7 @@
  *   - Translation and rotation increment limiting
  *
  * Outputs:
- *   /teleop/target_pose (PoseStamped): absolute desired pose, while enabled
+ *   /teleop/target_tcp_pose (PoseStamped): absolute desired TCP pose in lwr_base_link, while enabled
  *   /teleop/enabled     (Bool): continuous enable heartbeat
  *
  * V0.8: Target pose, enable heartbeat and keyboard rotation lock.
@@ -49,6 +49,7 @@
 #include <unistd.h>
 #include <cerrno>
 #include <string>
+#include <vector>
 
 class OmegaKukaMapping : public rclcpp::Node
 {
@@ -63,7 +64,25 @@ public:
 
         target_frame_ = this->declare_parameter<std::string>("target_frame", "lwr_base_link");
 
-        // Safety parameters
+        // CAD-derived flange-to-TCP transform (metres, row-major SO(3)).
+        // Both mapping and planner receive the same calibration YAML.
+        const auto offset = this->declare_parameter<std::vector<double>>(
+            "tcp_translation", {0.0, -0.4115, 0.098});
+        const auto rot = this->declare_parameter<std::vector<double>>(
+            "tcp_rotation_matrix", {0.,-1.,0.,0.,0.,-1.,1.,0.,0.});
+        if (offset.size() != 3 || rot.size() != 9)
+            throw std::invalid_argument("Invalid TCP parameter dimensions.");
+        for (int i = 0; i < 3; ++i) {
+            T_FG_.translation()(i) = offset[i];
+            for (int j = 0; j < 3; ++j)
+                T_FG_.linear()(i,j) = rot[3*i+j];
+        }
+        if (!T_FG_.matrix().allFinite() ||
+            !(T_FG_.linear().transpose()*T_FG_.linear()).isApprox(Eigen::Matrix3d::Identity(), 1e-8) ||
+            std::abs(T_FG_.linear().determinant()-1.0) > 1e-8)
+            throw std::invalid_argument("Invalid flange-to-TCP transform.");
+
+        // Safety parameters (mapping workspace and tracking error now at TCP)
         max_position_step_ = this->declare_parameter<double>("max_position_step", 0.1);
         max_orientation_step_ = this->declare_parameter<double>("max_orientation_step", 0.1);
         max_position_error_ = this->declare_parameter<double>("max_position_error", 0.2);
@@ -87,7 +106,7 @@ public:
         pedal_sub_ = this->create_subscription<std_msgs::msg::Bool>("/teleop/clutch", 1, std::bind(&OmegaKukaMapping::pedalCallback, this, std::placeholders::_1));
 
         // Publishers (volatile, keep last sample)
-        target_pose_pub_ = this->create_publisher<geometry_msgs::msg::PoseStamped>("/teleop/target_pose", 1);
+        target_pose_pub_ = this->create_publisher<geometry_msgs::msg::PoseStamped>("/teleop/target_tcp_pose", 1);
         teleop_enabled_pub_ = this->create_publisher<std_msgs::msg::Bool>("/teleop/enabled", 1);
 
         // Mapping and enable heartbeat: 50 Hz
@@ -145,6 +164,8 @@ private:
     Eigen::Vector3d omega_position_ = Eigen::Vector3d::Zero();
     Eigen::Matrix3d omega_rotation_ = Eigen::Matrix3d::Identity();
 
+    // All kuka_* pose variables below represent the TCP, not the flange.
+    Eigen::Isometry3d T_FG_ = Eigen::Isometry3d::Identity();
     Eigen::Vector3d kuka_position_ = Eigen::Vector3d::Zero();
     Eigen::Matrix3d kuka_rotation_ = Eigen::Matrix3d::Identity();
 
@@ -362,8 +383,11 @@ private:
             return;
         }
 
-        kuka_position_ = position;
-        kuka_rotation_ = rpyToRotation(rpy.roll, rpy.pitch, rpy.yaw);
+        // Feedback remains the flange pose. Convert exactly once before
+        // capturing clutch references, mapping, and checking TCP errors.
+        const Eigen::Matrix3d R_BF = rpyToRotation(rpy.roll, rpy.pitch, rpy.yaw);
+        kuka_position_ = position + R_BF * T_FG_.translation();
+        kuka_rotation_ = R_BF * T_FG_.linear();
         kuka_pose_time_ = std::chrono::steady_clock::now();
 
         if (!kuka_pose_received_)
