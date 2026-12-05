@@ -25,6 +25,10 @@ teleop_planner:
     max_linear_acceleration: 0.30    # m/s^2
     max_angular_acceleration: 1.0   # rad/s^2
 
+    # Independent pedal-release braking limits (Gazebo only).
+    stop_linear_acceleration: 0.8
+    stop_angular_acceleration: 3.0
+
     # Reference-to-goal deadbands; velocity ramps down within these distances.
     position_tolerance: 0.001     # m
     orientation_tolerance: 0.005   # rad

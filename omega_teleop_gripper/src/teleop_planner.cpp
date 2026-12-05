@@ -107,6 +107,9 @@ public:
         vmax_ = positive("max_linear_velocity",0.2); wmax_ = positive("max_angular_velocity",0.5);
         // Acceleration limits constrain changes in the reference velocities.
         amax_ = positive("max_linear_acceleration",0.3); alphamax_ = positive("max_angular_acceleration",2.0);
+        stop_a_=positive("stop_linear_acceleration",0.8);
+        stop_alpha_=positive("stop_angular_acceleration",3.0);
+        if(stop_a_>1.0||stop_alpha_>4.0) throw std::runtime_error("Unsupported experimental stop acceleration");
         // Deadbands stop commanding motion for very small reference errors.
         ptol_ = positive("position_tolerance",0.005); rtol_ = positive("orientation_tolerance",0.02);
         // Maximum age of received input messages (seconds).
@@ -205,6 +208,8 @@ private:
     // kp/kr = translation/rotation gains; vmax/wmax = speed caps;
     // amax/alphamax = acceleration caps; ptol/rtol = tracking deadbands;
     // max_pe/max_re = maximum flange error; fk_pe/fk_re = FK tolerances.
+    Time fault_entered_{};
+    double stop_a_=0.8,stop_alpha_=3.0;
     double frequency_,kp_,kr_,vmax_,wmax_,amax_,alphamax_,ptol_,rtol_,timeout_,radius_,max_pe_,max_re_,fk_pe_,fk_re_,margin_,joint_speed_cap_,prediction_horizon_,sigma_warn_,sigma_critical_,lambda_min_,lambda_max_;
     std::string root_,tip_;
     bool send_commands_=false;
@@ -540,8 +545,9 @@ private:
     {
         if (state_ != State::ACTIVE) return;
         state_ = State::STOPPING;
-        free_stop_pending_ = free_mode_ && !tcp_backend_;
-        if(tcp_backend_) {v_.setZero();w_.setZero();target_ok_=false;} // Controller brakes independently.
+        // Rebase braking on measured TCP pose/twist rather than the old goal.
+        free_stop_pending_ = free_mode_ || tcp_backend_;
+        target_ok_=false;
         armed_ = false;
         RCLCPP_INFO(get_logger(), "STOPPING: decelerating reference");
     }
@@ -550,6 +556,7 @@ private:
     // hold pose. This is NOT a certified emergency stop or torque disable.
     void enterFault(const char* reason)
     {
+        if(state_!=State::FAULT) fault_entered_=Clock::now();
         if(state_!=State::FAULT)RCLCPP_ERROR(get_logger(),"FAULT: %s. Release and re-press after recovery.",reason);
         free_stop_pending_=false;
         state_=State::FAULT; armed_=false; release_seen_=false; enable_low_seen_=false; v_.setZero(); w_.setZero(); fault_hold_set_=false; reference_set_=false;
@@ -562,9 +569,10 @@ private:
     {
         auto msg=[this](const Pose& P){Target m;m.header.stamp=now();m.header.frame_id=root_;m.pose.position.x=P.translation().x();m.pose.position.y=P.translation().y();m.pose.position.z=P.translation().z();Eigen::Quaterniond q(P.linear());q.normalize();m.pose.orientation.x=q.x();m.pose.orientation.y=q.y();m.pose.orientation.z=q.z();m.pose.orientation.w=q.w();return m;};
         preview_pub_->publish(msg(F));tcp_pub_->publish(msg(G));
-        // New backend accepts quaternion TCP references only during ACTIVE.
-        // Its independent clutch and heartbeat gate discards stale goals.
-        if(tcp_command_pub_ && state_==State::ACTIVE) tcp_command_pub_->publish(msg(G));
+        // Generic controller receives ACTIVE, STOPPING and HOLD references.
+        // On FAULT stop streaming; the downstream watchdog brakes stale input.
+        if(tcp_command_pub_ && state_!=State::FAULT && state_!=State::IDLE)
+            tcp_command_pub_->publish(msg(G));
         if(command_pub_) { Command m;m.id=0;m.position.x=F.translation().x();m.position.y=F.translation().y();m.position.z=F.translation().z();const auto& R=F.linear();m.orientation.roll=std::atan2(R(2,1),R(2,2));m.orientation.pitch=std::atan2(-R(2,0),std::hypot(R(2,1),R(2,2)));m.orientation.yaw=std::atan2(R(1,0),R(0,0));command_pub_->publish(m); }
     }
     // ACTIVE indicates goal tracking only, not physical robot motion.
@@ -637,15 +645,7 @@ private:
             }
             publishPose(fault_hold_,fault_hold_*T_FG_);
             if(!safe||!signalsReady()) {armed_=false;release_seen_=false;enable_low_seen_=false;return;}
-            if(!pressed_&&!enabled_&&qd_.cwiseAbs().maxCoeff()<=0.03){release_seen_=true;enable_low_seen_=true;state_=State::HOLD;reference_=fault_hold_*T_FG_;reference_set_=true;RCLCPP_INFO(get_logger(),"Fault cleared while released; new press required");}
-            return;
-        }
-        // TCP backend Quick Stop: the controller brakes measured joint motion.
-        // Diagnostics follow measured TCP until stationary, not the abandoned goal.
-        if(tcp_backend_ && state_==State::STOPPING) {
-            reference_=actual_*T_FG_;reference_set_=true;v_.setZero();w_.setZero();
-            publishPose(actual_,reference_);
-            if(qd_.cwiseAbs().maxCoeff()<=0.03) {state_=State::HOLD;armed_=false;RCLCPP_INFO(get_logger(),"HOLD: measured joints nearly stationary; release and press again");}
+            if(!pressed_&&!enabled_&&qd_.cwiseAbs().maxCoeff()<=0.03&&std::chrono::duration<double>(Clock::now()-fault_entered_).count()>timeout_){release_seen_=true;enable_low_seen_=true;state_=State::HOLD;reference_=actual_*T_FG_;reference_set_=true;RCLCPP_INFO(get_logger(),"Fault cleared while released; new press required");}
             return;
         }
         // IDLE/HOLD: wait for an explicit new activation. Reject targets
@@ -662,7 +662,6 @@ private:
                 reference_=actual_*T_FG_;v_.setZero();w_.setZero();free_target_rejected_=false;state_=State::ACTIVE;armed_=false;RCLCPP_INFO(get_logger(),"ACTIVE");
             } else {
                 if(state_==State::HOLD) {
-                    if(tcp_backend_) {publishPose(reference_*T_FG_.inverse(),reference_);return;}
                     if (free_mode_) {
                         const auto result=inspectFreeCandidate(reference_,reference_,dt);
                         if (result==FreeCandidate::INVALID) {enterFault("Invalid Free hold prediction");return;}
@@ -702,7 +701,7 @@ private:
                 "FREE DIRECT | sigma_min %.5f | lambda %.4f",sigma_,lambda_);
             return;
         }
-        if (free_mode_ && state_==State::STOPPING && free_stop_pending_) {
+        if (state_==State::STOPPING && free_stop_pending_) {
             if (!initializeFreeStop()) {enterFault("Invalid measured TCP braking state");return;}
         }
         // STOPPING uses zero desired velocities and ignores the last target.
@@ -736,7 +735,9 @@ private:
         // ||v_new-v_old|| <= a_max*dt and likewise for angular velocity.
         // Translation integrates the average velocity. Orientation uses the
         // SO(3) exponential and left multiplication (base-frame angular rate).
-        V3 vn=approach(v_,vd,amax_*dt),wn=approach(w_,wd,alphamax_*dt);
+        const double a=state_==State::STOPPING?stop_a_:amax_;
+        const double alpha=state_==State::STOPPING?stop_alpha_:alphamax_;
+        V3 vn=approach(v_,vd,a*dt),wn=approach(w_,wd,alpha*dt);
         Pose next = reference_;
         next.translation() += 0.5 * (v_ + vn) * dt;
         next.linear() = expR(0.5 * (w_ + wn) * dt) * reference_.linear();
@@ -748,6 +749,7 @@ private:
             const auto result=inspectFreeCandidate(next,reference_,dt);
             if (result==FreeCandidate::INVALID) {enterFault("Invalid Free braking prediction");return;}
             if (result==FreeCandidate::REJECT) {
+                if(tcp_backend_) {enterFault("TCP braking prediction rejected; watchdog stop");return;}
                 // If the local hard-limit prediction rejects braking, abandon
                 // this reference trajectory and attempt a measured-pose hold.
                 // This exceptional fallback does not guarantee smooth braking.
@@ -763,8 +765,8 @@ private:
             // scale the integrated pose independently of its velocity state.
             bool accepted=false;
             for (const double scale : {0.5, 0.25, 0.125, 0.0}) {
-                const V3 cv=approach(v_,scale*vd,amax_*dt);
-                const V3 cw=approach(w_,scale*wd,alphamax_*dt);
+                const V3 cv=approach(v_,scale*vd,a*dt);
+                const V3 cw=approach(w_,scale*wd,alpha*dt);
                 Pose trial=reference_;
                 trial.translation()+=0.5*(v_+cv)*dt;
                 trial.linear()=expR(0.5*(w_+cw)*dt)*reference_.linear();
@@ -777,6 +779,9 @@ private:
                 RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),1000,
                     "FAST: predicted soft limit; reduced reference speed");
             } else {
+                if(state_==State::STOPPING && tcp_backend_) {
+                    enterFault("No safe TCP braking reference; watchdog stop");return;
+                }
                 // No acceleration-bounded candidate passed. Freeze the last
                 // accepted reference if still safe. This exceptional hold is
                 // NOT an acceleration-bounded stop or physical E-stop.

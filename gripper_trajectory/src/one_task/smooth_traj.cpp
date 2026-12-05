@@ -2,7 +2,7 @@
  * Author: Tingyu
  * Filename: smooth_traj.cpp
  * Function: This node is the upper node of one_task_inverse_kinematics, 
- *           which is designed to publish command for one_task controller.
+ *           which publishes validated TCP commands to the generic TCP controller.
  *           
  *           
  * Node:     ros2 run gripper_trajectory smooth_traj
@@ -13,7 +13,7 @@
  *
  * Description:
  *   High-level Cartesian trajectory generation node for the KUKA LWR4+
- *   robot using the one_task_inverse_kinematics controller.
+ *   robot using the generic TCP inverse kinematics controller.
  *
  * Control Mode:
  *   TCP Base control with 6-DoF relative motion commands.
@@ -56,8 +56,8 @@
  * Execution:
  *   Each accepted command generates a point-to-point Cartesian
  *   trajectory from the current TCP pose to the desired TCP pose.
- *   At each trajectory step, the desired TCP pose is converted into
- *   a flange pose and published to the inverse kinematics controller.
+ *   At each trajectory step, the original flange-space safety check is retained,
+ *   then the absolute TCP pose is published to the generic controller.
  *   After convergence, the controller retains the final target pose
  *   until a new valid motion command is received.
  *
@@ -75,8 +75,8 @@
  *       sensor_msgs/msg/JointState
  *
  * Published Topic:
- *   /lwr/one_task_inverse_kinematics/command
- *       lwr_controllers/msg/PoseRPY
+ *   /lwr/tcp_inverse_kinematics/command
+ *       geometry_msgs/msg/PoseStamped (absolute TCP, base frame)
  *
  * ROS2 Execution:
  *   ros2 run gripper_trajectory smooth_traj
@@ -84,6 +84,8 @@
 
 #include "rclcpp/rclcpp.hpp"
 #include "std_msgs/msg/float64.hpp"
+#include "geometry_msgs/msg/pose_stamped.hpp"
+#include "std_msgs/msg/bool.hpp"
 #include "geometry_msgs/msg/twist.hpp"
 #include "lwr_controllers/msg/pose_rpy.hpp"
 #include "lwr_controllers/msg/pose_rpy_stamped.hpp"
@@ -142,11 +144,7 @@ private:
 
 
     // Flange -> Gripper TCP translation [m]
-    const Eigen::Vector3d p_FG{
-        -0.009121515,
-        0.408611158,  //maybe this number is negative
-        -0.093006116 //0.093
-    };
+    const Eigen::Vector3d p_FG{0.0, -0.4115, 0.098};
 
     // Flange -> Gripper TCP orientation
     const Eigen::Matrix3d R_FG =
@@ -224,7 +222,34 @@ private:
         pub_tooltip->publish(msg);
     }
 
-    rclcpp::Publisher<lwr_controllers::msg::PoseRPY>::SharedPtr pub_command; // pose command to controller
+    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr pub_command;
+    rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr sub_stop;
+    bool completed_hold=false;
+
+    bool command_link_ready() const {
+        return pub_command->get_subscription_count()==1 &&
+               nh->count_publishers("/lwr/tcp_inverse_kinematics/command")==1;
+    }
+
+    // Retain flange candidates internally for the original preflight and
+    // predictive safety model. Convert only at the output boundary.
+    void publish_tcp_command(const lwr_controllers::msg::PoseRPY& flange) {
+        if(motion_fault) return;
+        if(!command_link_ready() || nh->now().nanoseconds()<=0) {
+            trigger_motion_fault("TCP command link or clock invalid");return;
+        }
+        Eigen::Isometry3d F=Eigen::Isometry3d::Identity();
+        F.translation()=Eigen::Vector3d(flange.position.x,flange.position.y,flange.position.z);
+        F.linear()=rpy_to_rotation(flange.orientation.roll,flange.orientation.pitch,flange.orientation.yaw);
+        const Eigen::Isometry3d G=F*get_flange_to_tcp();
+        if(!G.matrix().allFinite()) {trigger_motion_fault("Invalid TCP command");return;}
+        const Eigen::Quaterniond q=Eigen::Quaterniond(G.linear()).normalized();
+        geometry_msgs::msg::PoseStamped msg;
+        msg.header.stamp=nh->now();msg.header.frame_id="lwr_base_link";
+        msg.pose.position.x=G.translation().x();msg.pose.position.y=G.translation().y();msg.pose.position.z=G.translation().z();
+        msg.pose.orientation.x=q.x();msg.pose.orientation.y=q.y();msg.pose.orientation.z=q.z();msg.pose.orientation.w=q.w();
+        pub_command->publish(msg);
+    }
     rclcpp::Publisher<lwr_controllers::msg::PoseRPYStamped>::SharedPtr pub_tooltip;
 
 
@@ -396,6 +421,9 @@ private:
     }
 
     bool can_accept_action() {
+        if(!command_link_ready() || nh->now().nanoseconds()<=0) {
+            RCLCPP_WARN(nh->get_logger(),"TCP controller link not ready; stop other command publishers");return false;
+        }
         if (!pose_initialized) {
             RCLCPP_WARN(nh->get_logger(), "Pose not initialized. Ignoring action.");
             return false;
@@ -547,13 +575,10 @@ private:
 
         RCLCPP_ERROR(nh->get_logger(), "Motion fault: %s", reason.c_str());
 
-        if (capture_hold_pose()) {
-            pub_command->publish(hold_pose);
-        }
-        else {
-            RCLCPP_ERROR(nh->get_logger(), "Cannot hold pose: feedback unavailable.");
-            RCLCPP_ERROR(nh->get_logger(), "External stop required; pose hold unavailable.");
-        }
+        completed_hold=false;
+        // Stop streaming stale targets. Generic controller watchdog performs
+        // joint braking. This is not an instantaneous physical E-stop.
+        RCLCPP_ERROR(nh->get_logger(),"TCP command stream stopped; verify downstream stop");
     }
 
 
@@ -1072,6 +1097,9 @@ public:
 
     SmoothTrajNode() {
 
+        if(!nh->get_parameter("use_sim_time").as_bool() ||
+           !nh->declare_parameter<bool>("confirm_gazebo_only",true))
+            throw std::runtime_error("TCP smooth_traj requires isolated Gazebo: use_sim_time:=true and confirm_gazebo_only:=true");
         load_joint_limits();
         initialize_kinematics();
 
@@ -1079,7 +1107,9 @@ public:
         sub_action = nh->create_subscription<geometry_msgs::msg::Twist>(
             "/ee_action", 1, std::bind(&SmoothTrajNode::callback_action, this, std::placeholders::_1));
 
-        pub_command = nh->create_publisher<lwr_controllers::msg::PoseRPY>("/lwr/one_task_inverse_kinematics/command", 10);
+        pub_command = nh->create_publisher<geometry_msgs::msg::PoseStamped>("/lwr/tcp_inverse_kinematics/command", 1);
+        sub_stop = nh->create_subscription<std_msgs::msg::Bool>("/smooth_traj/stop",1,
+            [this](std_msgs::msg::Bool::ConstSharedPtr m){if(m->data) trigger_motion_fault("Operator stop requested");});
         
         pub_tooltip = nh->create_publisher<lwr_controllers::msg::PoseRPYStamped>("/cartesian_position/pose/gripper_tooltip",10);
 
@@ -1095,18 +1125,14 @@ public:
 
     // Periodic safety watchdog
     void callback_safety() {
-        if (motion_fault) {
-            if (hold_pose_initialized && check_feedback()) {
-                pub_command->publish(hold_pose);
-            }
-            else {
-                hold_pose_initialized = false;
-                RCLCPP_ERROR_THROTTLE(nh->get_logger(), *nh->get_clock(), 2000, "External stop required; pose hold unavailable.");
-            }
+        if(motion_fault) return;
+        if(completed_hold && !executing && !settling && !action_pending) {
+            if(!check_predictive_safety(command_msg)) {trigger_motion_fault("Final TCP hold unsafe");return;}
+            publish_tcp_command(command_msg);
             return;
         }
-
         if (!executing && !settling && !action_pending) return;
+        if(!command_link_ready()) {trigger_motion_fault("TCP command source/link changed");return;}
 
         if (!check_motion_safety()) {
             if (action_pending && !executing && !settling) {
@@ -1402,6 +1428,7 @@ public:
                 return;
             }
             action_pending  = false;
+            completed_hold  = false;
             executing       = true;
             step_start_time = nh->now();
             RCLCPP_INFO(nh->get_logger(), "[smooth_traj_node] Executing step (T=%.2f s) ...", T);
@@ -1443,7 +1470,8 @@ public:
                 return;
             }
             command_msg = candidate;
-            pub_command->publish(command_msg);
+            publish_tcp_command(command_msg);
+            if(motion_fault) return;
 
             if (finished) {
             executing = false;
@@ -1465,6 +1493,7 @@ public:
 
                 if ((nh->now() - tolerance_start_time).seconds() >= SETTLING_DURATION) {
                     settling = false;
+                    completed_hold = true;
                     within_tolerance = false;
 
                     RCLCPP_INFO(nh->get_logger(), "Target reached. Position error: %.6f m, orientation error: %.6f rad", calculate_position_error(), calculate_orientation_error());
@@ -1484,10 +1513,11 @@ public:
                     trigger_motion_fault("Predictive safety check failed during settling.");
                     return;
                 }
-                pub_command->publish(command_msg);
+                publish_tcp_command(command_msg);
+            if(motion_fault) return;
             }
         }
-        // Idle: do not publish a new command. The controller retains its last target.
+        // Idle after convergence: safety timer streams the final TCP hold.
     }
 };
 
