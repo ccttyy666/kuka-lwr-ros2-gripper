@@ -60,6 +60,9 @@ class OmegaKukaMapping : public rclcpp::Node
 public:
     OmegaKukaMapping() : Node("omega_kuka_mapping")
     {
+        const auto deployment=this->declare_parameter<std::string>("deployment_mode","simulation");
+        if(deployment!="simulation"&&deployment!="hardware") throw std::invalid_argument("Invalid deployment_mode");
+        if(deployment=="hardware"&&this->get_parameter("use_sim_time").as_bool()) throw std::invalid_argument("Hardware mapping requires system time");
         // Mapping parameters
         position_scale_ = this->declare_parameter<double>("position_scale", 1.0);
         orientation_scale_ = this->declare_parameter<double>("orientation_scale", 0.7);
@@ -71,9 +74,9 @@ public:
         // CAD-derived flange-to-TCP transform (metres, row-major SO(3)).
         // Both mapping and planner receive the same calibration YAML.
         const auto offset = this->declare_parameter<std::vector<double>>(
-            "tcp_translation", {0.0, -0.4115, 0.098});
+            "tcp_translation", deployment=="hardware"?std::vector<double>{}:std::vector<double>{0.0,-0.4115,0.098});
         const auto rot = this->declare_parameter<std::vector<double>>(
-            "tcp_rotation_matrix", {0.,-1.,0.,0.,0.,-1.,1.,0.,0.});
+            "tcp_rotation_matrix", deployment=="hardware"?std::vector<double>{}:std::vector<double>{0.,-1.,0.,0.,0.,-1.,1.,0.,0.});
         if (offset.size() != 3 || rot.size() != 9)
             throw std::invalid_argument("Invalid TCP parameter dimensions.");
         for (int i = 0; i < 3; ++i) {

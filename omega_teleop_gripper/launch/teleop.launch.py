@@ -6,6 +6,7 @@ this launch file. Fast command publication is enabled by default for isolated Ga
 
 import os
 import shutil
+import yaml
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -34,8 +35,22 @@ def launch_setup(context):
         raise RuntimeError('Free profile requires use_sim_time:=true (Gazebo only).')
     commands_enabled = LaunchConfiguration('publish_robot_commands').perform(context) == 'true'
     confirmed = LaunchConfiguration('confirm_gazebo_only').perform(context) == 'true'
-    if commands_enabled and not simulation:
-        raise RuntimeError('This simulation configuration cannot command hardware. Use publish_robot_commands:=false.')
+    hardware_file = LaunchConfiguration('hardware_profile_file').perform(context)
+    if not simulation and not hardware_file:
+        hardware_file = os.path.expanduser('~/.config/lwr_tcp/generated/teleop_planner_real.yaml')
+    if not simulation:
+        if not hardware_file or not os.path.isfile(hardware_file):
+            raise RuntimeError('Hardware requires a generated teleop hardware profile file.')
+        if LaunchConfiguration('controller_backend').perform(context) != 'tcp':
+            raise RuntimeError('Hardware profile supports only the TCP backend.')
+        with open(hardware_file) as f:
+            params=yaml.safe_load(f)['teleop_planner']['ros__parameters']
+        if params.get('deployment_mode')!='hardware' or params.get('use_sim_time') is not False:
+            raise RuntimeError('Invalid hardware profile.')
+        if commands_enabled and params.get('hardware_motion_enabled') is not True:
+            raise RuntimeError('Hardware motion disabled by deployment configuration.')
+    elif hardware_file:
+        raise RuntimeError('Do not load a hardware profile in Gazebo.')
     if profile == 'free' and commands_enabled and not confirmed:
         raise RuntimeError('Free motion requires confirm_gazebo_only:=true. Isolate Gazebo from hardware first.')
     # ROS time is only a configuration guard: it cannot establish that the
@@ -43,7 +58,7 @@ def launch_setup(context):
     shared_tcp_config = os.path.join(share, 'config', 'teleop_planner.yaml')
     if not os.path.isfile(shared_tcp_config):
         raise RuntimeError(f'Required shared TCP configuration unavailable: {shared_tcp_config}')
-    profile_files = []
+    profile_files = [hardware_file] if not simulation else []
     if profile == 'free':
         path = os.path.join(share, 'config', 'teleop_free.yaml')
         if not os.path.isfile(path) or not os.access(path, os.R_OK):
@@ -90,7 +105,7 @@ def launch_setup(context):
         package=PACKAGE, executable='omega_kuka_mapping',
         name='omega_kuka_mapping', output='screen',
         prefix=['xterm -T "Omega KUKA Mapping - P: Position / R: Rotation Lock" -e'],
-        parameters=[shared_tcp_config] + profile_files + [{'use_sim_time': sim_time, 'free_mode': profile == 'free'}],
+        parameters=([shared_tcp_config] if simulation else []) + profile_files + [{'use_sim_time': sim_time, 'free_mode': profile == 'free'}],
         condition=IfCondition(LaunchConfiguration('start_mapping')),
     )
 
@@ -101,6 +116,7 @@ def launch_setup(context):
     # Both nodes receive the same overlay, scoped by their exact node names.
     planner = Node(
         package=PACKAGE, executable='teleop_planner', name='teleop_planner',
+        arguments=['--hardware-profile'] if not simulation else [],
         output='screen',
         parameters=profile_files + [{'use_sim_time': sim_time,
                      'publish_robot_commands': publish_commands,
@@ -149,6 +165,7 @@ def generate_launch_description():
     arguments.append(DeclareLaunchArgument(
         'profile', default_value='fast', choices=['fast', 'free'],
         description='Fast online planning or Free direct tracking (simulation only).'))
+    arguments.append(DeclareLaunchArgument('hardware_profile_file', default_value='', description='Generated hardware teleop YAML; simulation leaves this empty.'))
     arguments.append(DeclareLaunchArgument(
         'controller_backend', default_value='tcp', choices=['tcp', 'flange'],
         description='Match the active ros2_control controller.'))

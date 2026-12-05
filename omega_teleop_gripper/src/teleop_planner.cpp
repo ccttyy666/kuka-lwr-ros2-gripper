@@ -146,15 +146,20 @@ public:
         const bool gazebo_confirmed = declare_parameter<bool>("confirm_gazebo_only",false);
         if (free_mode_ && !get_parameter("use_sim_time").as_bool())
             throw std::runtime_error("Free mode requires use_sim_time=true");
-        if (send_commands_ && !get_parameter("use_sim_time").as_bool())
-            throw std::runtime_error("This CAD-calibrated simulation configuration cannot command hardware");
+        const auto deployment=declare_parameter<std::string>("deployment_mode","simulation");
+        const bool authorized=declare_parameter<bool>("hardware_motion_enabled",false);
+        if(deployment!="simulation"&&deployment!="hardware") throw std::runtime_error("Invalid deployment_mode");
+        hardware_mode_=deployment=="hardware";
+        if(hardware_mode_ && get_parameter("use_sim_time").as_bool()) throw std::runtime_error("Hardware requires system time");
+        if(hardware_mode_ && (free_mode_||!tcp_backend_||(send_commands_&&!authorized))) throw std::runtime_error("Hardware profile requires Fast TCP and reviewed motion configuration");
+        if(send_commands_&&!hardware_mode_&&!get_parameter("use_sim_time").as_bool()) throw std::runtime_error("Simulation command output requires simulation time");
         if (free_mode_ && send_commands_ && !gazebo_confirmed)
             throw std::runtime_error("Free command output requires confirm_gazebo_only=true");
         // CAD-derived flange-to-gripper transformation for this Gazebo tool.
         // The translation is expressed in the flange frame. The rotation
         // matrix is stored row-major in YAML (9 scalar entries).
-        const auto offset = declare_parameter<std::vector<double>>("tcp_translation",{0.0,-0.4115,0.098});
-        const auto rot = declare_parameter<std::vector<double>>("tcp_rotation_matrix",{0.,-1.,0.,0.,0.,-1.,1.,0.,0.});
+        const auto offset = declare_parameter<std::vector<double>>("tcp_translation",hardware_mode_?std::vector<double>{}:std::vector<double>{0.0,-0.4115,0.098});
+        const auto rot = declare_parameter<std::vector<double>>("tcp_rotation_matrix",hardware_mode_?std::vector<double>{}:std::vector<double>{0.,-1.,0.,0.,0.,-1.,1.,0.,0.});
         if (offset.size()!=3 || rot.size()!=9) throw std::runtime_error("Invalid TCP parameter dimensions");
         for(int i=0;i<3;++i) { T_FG_.translation()(i)=offset[i]; for(int j=0;j<3;++j) T_FG_.linear()(i,j)=rot[3*i+j]; }
         // Reject non-finite transforms, non-orthonormal rotations and
@@ -189,7 +194,7 @@ public:
         // The wall timer drives planning even when the target stream pauses.
         timer_=create_wall_timer(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<double>(1.0/frequency_)),[this]{tick();});
         RCLCPP_INFO(get_logger(),"Planner profile: %s",free_mode_?"FREE / DIRECT (Gazebo only)":"FAST / ONLINE");
-        RCLCPP_INFO(get_logger(),"Planner started: %.1f Hz, %s. Release pedal before enabling.",frequency_,send_commands_?"COMMAND OUTPUT (Gazebo only)":"PREVIEW ONLY");
+        RCLCPP_INFO(get_logger(),"Planner started: %.1f Hz, %s. Release pedal before enabling.",frequency_,send_commands_?"COMMAND OUTPUT (check deployment profile)":"PREVIEW ONLY");
     }
 private:
     // =============================================================
@@ -213,6 +218,7 @@ private:
     double frequency_,kp_,kr_,vmax_,wmax_,amax_,alphamax_,ptol_,rtol_,timeout_,radius_,max_pe_,max_re_,fk_pe_,fk_re_,margin_,joint_speed_cap_,prediction_horizon_,sigma_warn_,sigma_critical_,lambda_min_,lambda_max_;
     std::string root_,tip_;
     bool send_commands_=false;
+    bool hardware_mode_=false;
     bool free_mode_=false;
     // Defer initialization of direct-mode braking until the next timer tick,
     // where fresh FK/Jacobian and joint velocity feedback are available.
@@ -303,6 +309,16 @@ private:
     // obtain joint names in chain order and derive soft limits from URDF.
     void initKinematics(const std::string& xml)
     {
+        // The FRI URDF and operating envelope are supplied by the hardware profile.
+        const bool real_model = (xml.find("lwr_hw/LWRSystemHardware") != std::string::npos || xml.find("lwr_hw/LWRHWFRI") != std::string::npos);
+        const bool gazebo_model = xml.find("lwr_hw/LWRHWGazebo") != std::string::npos;
+        if(hardware_mode_ && (!real_model || gazebo_model))
+            throw std::runtime_error("Hardware profile requires the expanded FRI URDF");
+        if(!hardware_mode_ && real_model)
+            throw std::runtime_error("Simulation profile cannot use FRI robot_description");
+        const auto op_lo=declare_parameter<std::vector<double>>("joint_lower_limits",std::vector<double>{});
+        const auto op_hi=declare_parameter<std::vector<double>>("joint_upper_limits",std::vector<double>{});
+        if(hardware_mode_&&(op_lo.size()!=7||op_hi.size()!=7))throw std::runtime_error("Missing hardware joint envelope");
         urdf::Model model; KDL::Tree tree;
         if(xml.empty()||!model.initString(xml)||!kdl_parser::treeFromString(xml,tree)||!tree.getChain(root_,tip_,chain_)||chain_.getNrOfJoints()!=7)
             throw std::runtime_error("Invalid robot_description or KDL chain; provide the correct URDF");
@@ -317,6 +333,10 @@ private:
             names_.push_back(name);
             hard_lo_(k)=u->limits->lower; hard_hi_(k)=u->limits->upper;
             hard_speed_(k)=u->limits->velocity;
+            if(hardware_mode_) {
+                if(name!=std::vector<std::string>{"lwr_a1_joint","lwr_a2_joint","lwr_e1_joint","lwr_a3_joint","lwr_a4_joint","lwr_a5_joint","lwr_a6_joint"}[k]||!std::isfinite(op_lo[k])||!std::isfinite(op_hi[k])||op_lo[k]<hard_lo_(k)||op_hi[k]>hard_hi_(k)) throw std::runtime_error("Invalid hardware joint envelope/order");
+                hard_lo_(k)=op_lo[k];hard_hi_(k)=op_hi[k];
+            }
             lo_(k)=hard_lo_(k)+margin_; hi_(k)=hard_hi_(k)-margin_;
             speed_(k)=std::min(joint_speed_cap_,hard_speed_(k));
             if(!std::isfinite(lo_(k))||!std::isfinite(hi_(k))||!std::isfinite(u->limits->velocity)||lo_(k)>=hi_(k)||speed_(k)<=0)throw std::runtime_error("Invalid limits: "+name);
@@ -645,7 +665,7 @@ private:
             }
             publishPose(fault_hold_,fault_hold_*T_FG_);
             if(!safe||!signalsReady()) {armed_=false;release_seen_=false;enable_low_seen_=false;return;}
-            if(!pressed_&&!enabled_&&qd_.cwiseAbs().maxCoeff()<=0.03&&std::chrono::duration<double>(Clock::now()-fault_entered_).count()>timeout_){release_seen_=true;enable_low_seen_=true;state_=State::HOLD;reference_=actual_*T_FG_;reference_set_=true;RCLCPP_INFO(get_logger(),"Fault cleared while released; new press required");}
+            if(!hardware_mode_&&!pressed_&&!enabled_&&qd_.cwiseAbs().maxCoeff()<=0.03&&std::chrono::duration<double>(Clock::now()-fault_entered_).count()>timeout_){release_seen_=true;enable_low_seen_=true;state_=State::HOLD;reference_=actual_*T_FG_;reference_set_=true;RCLCPP_INFO(get_logger(),"Fault cleared while released; new press required");}
             return;
         }
         // IDLE/HOLD: wait for an explicit new activation. Reject targets
@@ -831,25 +851,23 @@ int main(int argc, char** argv)
     bool initialized = false;
     try
     {
-        const std::string share = ament_index_cpp::get_package_share_directory("omega_teleop_gripper");
-        const std::string robot_yaml = share + "/config/robot_description.yaml";
-        const std::string planner_yaml = share + "/config/teleop_planner.yaml";
-
-        for (const auto& file : {robot_yaml, planner_yaml})
-        {
-            std::ifstream input(file);
-            if (!input.good())
-                throw std::runtime_error("Required parameter file unavailable: " + file);
+        bool hardware_file_only=false;
+        for(int i=1;i<argc;++i) if(std::string(argv[i])=="--hardware-profile") hardware_file_only=true;
+        const std::string share=ament_index_cpp::get_package_share_directory("omega_teleop_gripper");
+        const std::string robot_yaml=share+"/config/robot_description.yaml";
+        const std::string planner_yaml=share+"/config/teleop_planner.yaml";
+        std::vector<std::string> arguments{argv[0]};
+        if(!hardware_file_only) {
+            for(const auto& file:{robot_yaml,planner_yaml}) {std::ifstream input(file);if(!input.good())throw std::runtime_error("Missing parameter file: "+file);}
+            arguments.insert(arguments.end(),{"--ros-args","--params-file",robot_yaml,"--params-file",planner_yaml,"--"});
         }
-
-        // Own the strings for the lifetime of rclcpp::init(). Build pointer
-        // storage only after all strings have been appended to the vector.
-        std::vector<std::string> arguments{
-            argv[0], "--ros-args", "--params-file", robot_yaml,
-            "--params-file", planner_yaml, "--"
-        };
-        for (int i = 1; i < argc; ++i)
-            arguments.emplace_back(argv[i]);
+        bool supplied_file=false;
+        for(int i=1;i<argc;++i) {
+            const std::string arg(argv[i]);if(arg=="--hardware-profile")continue;
+            if(arg=="--params-file")supplied_file=true;
+            arguments.emplace_back(arg);
+        }
+        if(hardware_file_only&&!supplied_file)throw std::runtime_error("Complete hardware parameter file required");
 
         std::vector<const char*> ros_argv;
         ros_argv.reserve(arguments.size() + 1);
@@ -860,8 +878,8 @@ int main(int argc, char** argv)
         rclcpp::init(static_cast<int>(arguments.size()), ros_argv.data());
         initialized = true;
         auto logger = rclcpp::get_logger("teleop_planner");
-        RCLCPP_INFO(logger, "Default robot YAML: %s", robot_yaml.c_str());
-        RCLCPP_INFO(logger, "Default planner YAML: %s", planner_yaml.c_str());
+        if(hardware_file_only) RCLCPP_INFO(logger,"Using supplied hardware configuration only");
+        else {RCLCPP_INFO(logger,"Default robot YAML: %s",robot_yaml.c_str());RCLCPP_INFO(logger,"Default planner YAML: %s",planner_yaml.c_str());}
 
         // Use the single-threaded executor: callbacks share planner state.
         rclcpp::spin(std::make_shared<TeleopPlanner>());
