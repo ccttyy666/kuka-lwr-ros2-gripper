@@ -24,8 +24,12 @@
  *   /teleop/target_tcp_pose (PoseStamped): absolute desired TCP pose in lwr_base_link, while enabled
  *   /teleop/enabled     (Bool): continuous enable heartbeat
  *
- * V0.8: Target pose, enable heartbeat and keyboard rotation lock.
- * Rotation is locked at startup; press R to toggle rotation control.
+ * V1.0: Fast tracking-error warnings; planner limits reference motion.
+ * V0.9: Independent keyboard TCP position and orientation locks.
+ * Position is unlocked at startup; press P to toggle translation control.
+ * Rotation is locked at startup; press R to toggle orientation control.
+ * Both locks persist across clutch release; references are re-anchored
+ * to the measured TCP on each new clutch engagement.
  * No commands are sent directly to the robot controller.
  */
 
@@ -118,6 +122,7 @@ public:
 
         initializeKeyboard();
         RCLCPP_INFO(this->get_logger(), "Rotation LOCKED. Press R to toggle rotation control.");
+        RCLCPP_INFO(this->get_logger(), "TCP position UNLOCKED. Press P to toggle position control.");
 
         RCLCPP_INFO(this->get_logger(), "Omega KUKA mapping node started.");
         RCLCPP_INFO(this->get_logger(), "Position scale: %.2f | Orientation scale: %.2f", position_scale_, orientation_scale_);
@@ -145,17 +150,23 @@ private:
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr teleop_enabled_pub_;
     rclcpp::TimerBase::SharedPtr mapping_timer_;
 
-    // Rotation lock and non-blocking terminal keyboard input
+    // Independent TCP position/orientation locks and non-blocking keyboard input
     std::string target_frame_ = "lwr_base_link";
     bool rotation_locked_ = true;
+    bool position_locked_ = false;  // Translation is enabled by default.
     bool free_mode_ = false;  // Startup-only simulation profile; never a hardware safety setting.
     Eigen::Matrix3d locked_rotation_ = Eigen::Matrix3d::Identity();
+    // Locked absolute TCP position, expressed in lwr_base_link [m].
+    Eigen::Vector3d locked_position_ = Eigen::Vector3d::Zero();
     bool keyboard_ready_ = false;
     struct termios original_terminal_{};
     bool r_seen_ = false;
     std::chrono::steady_clock::time_point last_r_time_;
+    bool p_seen_ = false;
+    std::chrono::steady_clock::time_point last_p_time_;
     // A terminal reports characters, not key release events.
     const std::chrono::milliseconds r_quiet_period_{750};
+    const std::chrono::milliseconds p_quiet_period_{750};
 
     // ==================================================
     // 2. Current master and slave poses
@@ -492,6 +503,7 @@ private:
         // Re-anchor to the measured pose on each clutch engagement.
         // Keep the lock mode, but do not resume an old motion target.
         locked_rotation_ = kuka_rotation_;
+        locked_position_ = kuka_position_;
 
         if (!checkWorkspace())
             return false;
@@ -588,6 +600,15 @@ private:
 
     void calculatePositionMapping()
     {
+        // Freeze the desired TCP point in base axes, not the flange.
+        // Ignore master translation while allowing independent rotation.
+        if (position_locked_)
+        {
+            omega_delta_position_.setZero();
+            kuka_target_position_ = locked_position_;
+            return;
+        }
+
         omega_delta_position_ = omega_position_ - omega_initial_position_;
 
         kuka_target_position_ = kuka_initial_position_ + position_scale_ * mapping_rotation_ * omega_delta_position_;
@@ -667,10 +688,19 @@ private:
         // Tracking error protection
         calculateTrackingError();
 
+        // Preserve the absolute TCP target (including position lock). A large
+        // finite operator displacement is not itself a hardware fault; the
+        // planner limits its reference against measured flange feedback.
+        if (!std::isfinite(position_error_norm_) ||
+            !std::isfinite(orientation_error_angle_))
+        {
+            disableTeleop("Non-finite Cartesian tracking error.");
+            return;
+        }
         if (!checkTrackingError())
         {
-            disableTeleop("Excessive Cartesian tracking error.");
-            return;
+            RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 1000,
+                "FAST: large TCP target error; planner will limit reference motion.");
         }
 
         // Calculate limited motion command
@@ -730,7 +760,7 @@ private:
     {
         if (!isatty(STDIN_FILENO) || tcgetattr(STDIN_FILENO, &original_terminal_) != 0)
         {
-            RCLCPP_WARN(this->get_logger(), "No interactive terminal. R key unavailable; rotation remains locked.");
+            RCLCPP_WARN(this->get_logger(), "No interactive terminal. R/P keys unavailable; startup lock modes retained.");
             return;
         }
 
@@ -740,7 +770,7 @@ private:
         settings.c_cc[VTIME] = 0;
         if (tcsetattr(STDIN_FILENO, TCSANOW, &settings) != 0)
         {
-            RCLCPP_WARN(this->get_logger(), "Cannot configure keyboard; rotation remains locked.");
+            RCLCPP_WARN(this->get_logger(), "Cannot configure keyboard; startup lock modes retained.");
             return;
         }
         keyboard_ready_ = true;
@@ -770,21 +800,31 @@ private:
                 return;
             restoreKeyboard();
             rotation_locked_ = true;
+            position_locked_ = true;
             disableTeleop("Keyboard input failed.");
             return;
         }
 
         for (ssize_t i = 0; i < count; ++i)
         {
-            if (keys[i] != 'r' && keys[i] != 'R')
-                continue;
-
             const auto now = std::chrono::steady_clock::now();
-            const bool new_press = !r_seen_ || now - last_r_time_ >= r_quiet_period_;
-            last_r_time_ = now;
-            r_seen_ = true;
-            if (new_press)
-                toggleRotationLock();
+            // Debounce each key independently so P and R can be used together.
+            if (keys[i] == 'r' || keys[i] == 'R')
+            {
+                const bool new_press = !r_seen_ || now - last_r_time_ >= r_quiet_period_;
+                last_r_time_ = now;
+                r_seen_ = true;
+                if (new_press)
+                    toggleRotationLock();
+            }
+            else if (keys[i] == 'p' || keys[i] == 'P')
+            {
+                const bool new_press = !p_seen_ || now - last_p_time_ >= p_quiet_period_;
+                last_p_time_ = now;
+                p_seen_ = true;
+                if (new_press)
+                    togglePositionLock();
+            }
         }
     }
 
@@ -806,17 +846,58 @@ private:
                 kuka_delta_rotation_.setIdentity();
             }
             rotation_locked_ = false;
-            RCLCPP_INFO(this->get_logger(), "Rotation UNLOCKED (6-DoF).");
+            RCLCPP_INFO(this->get_logger(), "Rotation UNLOCKED.");
         }
         else
         {
             if (teleop_enabled_)
                 locked_rotation_ = kuka_target_rotation_;
             rotation_locked_ = true;
-            RCLCPP_INFO(this->get_logger(), "Rotation LOCKED (3-DoF).");
+            RCLCPP_INFO(this->get_logger(), "Rotation LOCKED.");
         }
         // While disabled, only change mode. The next clutch activation
         // captures fresh references and does not issue a motion command here.
+    }
+
+    // Toggle translation independently of orientation. When active, freeze
+    // the last desired TCP position rather than jumping to measured feedback.
+    // On unlock, rebase only the translation channel to discard master motion
+    // accumulated while locked. The first unlocked target is continuous.
+    void togglePositionLock()
+    {
+        if (teleop_enabled_ && (!posesReady() || !pedalReady() || !pedal_pressed_ || !reference_initialized_))
+            disableTeleop("Invalid state during position mode switch.");
+
+        if (position_locked_)
+        {
+            if (teleop_enabled_)
+            {
+                omega_initial_position_ = omega_position_;
+                kuka_initial_position_ = locked_position_;
+                omega_delta_position_.setZero();
+            }
+            position_locked_ = false;
+            RCLCPP_INFO(this->get_logger(), "TCP position UNLOCKED.");
+        }
+        else
+        {
+            if (teleop_enabled_)
+            {
+                locked_position_ = kuka_target_position_;
+                RCLCPP_INFO(this->get_logger(),
+                    "TCP position LOCKED at [%.6f, %.6f, %.6f] m in %s.",
+                    locked_position_.x(), locked_position_.y(), locked_position_.z(),
+                    target_frame_.c_str());
+            }
+            else
+            {
+                RCLCPP_INFO(this->get_logger(),
+                    "TCP position LOCKED. Reference will be captured at next clutch engagement.");
+            }
+            position_locked_ = true;
+        }
+        // While disabled, only change the mode. No motion is published here.
+        // initializeReference() captures the actual TCP on the next clutch.
     }
 
     // Check actual and target Cartesian positions

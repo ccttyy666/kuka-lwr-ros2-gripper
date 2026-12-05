@@ -33,17 +33,17 @@ teleop_planner:
     # Fixed cube half-width, centred on the first valid flange feedback.
     # This is not a collision-free workspace certification.
     workspace_radius: 1.5         # m
-    max_position_error: 0.2       # m; maximum flange pose tracking error
-    max_orientation_error: 1.0     # rad
+    max_position_error: 0.35       # m; maximum flange pose tracking error
+    max_orientation_error: 1.5     # rad
 
     # Compare KDL flange FK to the measured flange pose every cycle.
     fk_position_tolerance: 0.01    # m
     fk_orientation_tolerance: 0.05 # rad
 
     # URDF-derived joint position range, reduced on each side by this margin.
-    joint_limit_margin: 0.174532925 # rad (10 degrees)
+    joint_limit_margin: 0.0872664626 # rad (5 degrees)
     max_joint_velocity: 1.0        # rad/s; capped by the URDF joint speed
-    prediction_horizon: 0.2        # s; local DLS extrapolation horizon
+    prediction_horizon: 0.1        # s; local DLS extrapolation horizon
 
     # Singularity protection: adaptive damping between warning and critical
     # regions; critical sigma triggers a fault. These thresholds assume the
@@ -61,5 +61,7 @@ teleop_planner:
 # Same transform used in mapping; launch loads this file for both nodes.
 omega_kuka_mapping:
   ros__parameters:
+    max_position_error: 0.35
+    max_orientation_error: 1.5
     tcp_translation: [0.0, -0.4115, 0.098]
     tcp_rotation_matrix: [0.0, -1.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0]

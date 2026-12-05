@@ -1,7 +1,7 @@
 """Launch the Omega.7–KUKA teleoperation stack (ROS 2 Humble).
 
 Start Gazebo/the robot controller and run pose_init separately before using
-this launch file. Motion command publication is disabled by default.
+this launch file. Fast command publication is enabled by default for isolated Gazebo.
 """
 
 import os
@@ -34,6 +34,8 @@ def launch_setup(context):
         raise RuntimeError('Free profile requires use_sim_time:=true (Gazebo only).')
     commands_enabled = LaunchConfiguration('publish_robot_commands').perform(context) == 'true'
     confirmed = LaunchConfiguration('confirm_gazebo_only').perform(context) == 'true'
+    if commands_enabled and not simulation:
+        raise RuntimeError('This simulation configuration cannot command hardware. Use publish_robot_commands:=false.')
     if profile == 'free' and commands_enabled and not confirmed:
         raise RuntimeError('Free motion requires confirm_gazebo_only:=true. Isolate Gazebo from hardware first.')
     # ROS time is only a configuration guard: it cannot establish that the
@@ -87,7 +89,7 @@ def launch_setup(context):
     mapping = Node(
         package=PACKAGE, executable='omega_kuka_mapping',
         name='omega_kuka_mapping', output='screen',
-        prefix=['xterm -T "Omega KUKA Mapping - R: Rotation Lock" -e'],
+        prefix=['xterm -T "Omega KUKA Mapping - P: Position / R: Rotation Lock" -e'],
         parameters=[shared_tcp_config] + profile_files + [{'use_sim_time': sim_time, 'free_mode': profile == 'free'}],
         condition=IfCondition(LaunchConfiguration('start_mapping')),
     )
@@ -123,17 +125,17 @@ def launch_setup(context):
     # handshake determine readiness. Release the pedal before enabling motion.
     return ([LogInfo(msg=f'Teleoperation profile: {profile}; command publication: ' +
                      LaunchConfiguration('publish_robot_commands').perform(context)),
-             LogInfo(msg='Start with pedal released. Focus the Mapping xterm for R.')]
+             LogInfo(msg='Start with pedal released. Focus the Mapping xterm for P/R.')]
             + handlers + [node for _, node in nodes])
 
 
 def generate_launch_description():
-    """Expose independent node switches and a safe default preview mode."""
+    """Expose independent node switches and a default Fast motion and optional preview mode."""
     # Gazebo is started separately. Real hardware uses use_sim_time:=false;
     # the fast simulation configuration has not been validated on hardware.
     defaults = [
         ('use_sim_time', 'true', 'Use Gazebo ROS time for mapping and planner stamps.'),
-        ('publish_robot_commands', 'false', 'Enable downstream commands; simulation tests only.'),
+        ('publish_robot_commands', 'true', 'Enable downstream commands; simulation tests only.'),
         ('confirm_gazebo_only', 'false', 'Confirm simulator is isolated from hardware before Free command output.'),
         ('start_omega', 'true', 'Start the existing Omega hardware driver.'),
         ('start_pedal', 'true', 'Start the USB foot pedal reader.'),

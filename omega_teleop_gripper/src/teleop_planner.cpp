@@ -140,6 +140,8 @@ public:
         const bool gazebo_confirmed = declare_parameter<bool>("confirm_gazebo_only",false);
         if (free_mode_ && !get_parameter("use_sim_time").as_bool())
             throw std::runtime_error("Free mode requires use_sim_time=true");
+        if (send_commands_ && !get_parameter("use_sim_time").as_bool())
+            throw std::runtime_error("This CAD-calibrated simulation configuration cannot command hardware");
         if (free_mode_ && send_commands_ && !gazebo_confirmed)
             throw std::runtime_error("Free command output requires confirm_gazebo_only=true");
         // CAD-derived flange-to-gripper transformation for this Gazebo tool.
@@ -429,7 +431,14 @@ private:
         const bool soft = sigma_>sigma_critical_ &&
             (q_.array()>=lo_.array()).all() && (q_.array()<=hi_.array()).all() &&
             (qd_.array().abs()<=speed_.array()).all() && inside(actual_.translation());
-        if (!free_mode_) return soft;
+        if (!free_mode_) {
+            // Measured soft-limit proximity is advisory; candidateSafe still
+            // enforces soft bounds. Actual hard bounds and critical singularity
+            // remain faults, as does leaving the configured flange workspace.
+            if (!soft) RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),1000,
+                "FAST: measured soft bound; limiting candidate motion");
+            return hardMeasuredSafe() && sigma_>sigma_critical_ && inside(actual_.translation());
+        }
         if (!soft || sigma_<sigma_warn_)
             RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),1000,
                 "FREE: measured soft bound or singularity warning (sigma_min=%.5f); monitoring only",sigma_);
@@ -607,11 +616,11 @@ private:
             // Do not generate a new pose command from a measured hard-limit
             // violation in Free mode. An independent simulator/controller stop
             // is required if the last downstream goal remains active.
-            if (free_mode_ && !hardMeasuredSafe()) {
+            if (!hardMeasuredSafe()) {
                 fault_hold_set_=false;
                 armed_=false; release_seen_=false; enable_low_seen_=false;
                 RCLCPP_ERROR_THROTTLE(get_logger(),*get_clock(),2000,
-                    "FREE: measured URDF limit violated; downstream stop required");
+                    "Measured URDF limit violated; downstream stop required");
                 return;
             }
             publishPose(fault_hold_,fault_hold_*T_FG_);
@@ -681,16 +690,26 @@ private:
         V3 vd=V3::Zero(),wd=V3::Zero();
         if(state_==State::ACTIVE){
             const Pose goal_flange = target_*T_FG_.inverse();
-            if(!goal_flange.matrix().allFinite()||!inside(goal_flange.translation())||
-               (goal_flange.translation()-actual_.translation()).norm()>max_pe_||
-               logR(goal_flange.linear()*actual_.linear().transpose()).norm()>max_re_){
-                enterFault("Target outside flange workspace or excessive flange target error");return;
+            if(!goal_flange.matrix().allFinite()){
+                enterFault("Invalid flange target");return;
             }
+            // Do not fault merely because the operator moves the goal faster
+            // than the robot. Bound each *reference* candidate against actual
+            // feedback. Outside-workspace goals request braking instead.
+            if(!inside(goal_flange.translation())) {
+                RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),1000,
+                    "FAST: target outside workspace; braking reference");
+            } else {
             // The mapping node now supplies the TCP goal directly.
             // Do not multiply by T_FG_ again.
             const Pose goal=target_;
             vd=desiredVelocity(goal.translation()-reference_.translation(),kp_,vmax_,amax_,ptol_);
             wd=desiredVelocity(logR(goal.linear()*reference_.linear().transpose()),kr_,wmax_,alphamax_,rtol_);
+            // Slow both components near singularities without changing the
+            // TCP goal or its locked position.
+            const double scale=std::clamp(sigma_/sigma_warn_,0.0,1.0);
+            vd*=scale; wd*=scale;
+            }
         }
         // Acceleration limits act on vector norms. Integrate with trapezoidal velocity.
         // ||v_new-v_old|| <= a_max*dt and likewise for angular velocity.
@@ -718,7 +737,44 @@ private:
                 return;
             }
         } else if(!candidateSafe(next,reference_,dt)) {
-            enterFault("Predicted joint / reference limit violation");return;
+            // Try progressively slower goals, including a bounded braking
+            // step. Recompute the trapezoidal increment each time; never
+            // scale the integrated pose independently of its velocity state.
+            bool accepted=false;
+            for (const double scale : {0.5, 0.25, 0.125, 0.0}) {
+                const V3 cv=approach(v_,scale*vd,amax_*dt);
+                const V3 cw=approach(w_,scale*wd,alphamax_*dt);
+                Pose trial=reference_;
+                trial.translation()+=0.5*(v_+cv)*dt;
+                trial.linear()=expR(0.5*(w_+cw)*dt)*reference_.linear();
+                trial.linear()=Eigen::Quaterniond(trial.linear()).normalized().toRotationMatrix();
+                if(candidateSafe(trial,reference_,dt)) {
+                    next=trial; vn=cv; wn=cw; accepted=true; break;
+                }
+            }
+            if(accepted) {
+                RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),1000,
+                    "FAST: predicted soft limit; reduced reference speed");
+            } else {
+                // No acceleration-bounded candidate passed. Freeze the last
+                // accepted reference if still safe. This exceptional hold is
+                // NOT an acceleration-bounded stop or physical E-stop.
+                // Keep ACTIVE while clutch is pressed so a feasible target
+                // can resume without a new clutch edge.
+                if(!candidateSafe(reference_,reference_,dt)) {
+                    const Pose measured_tcp=actual_*T_FG_;
+                    if(!candidateSafe(measured_tcp,measured_tcp,dt)) {
+                        enterFault("No safe Fast hold reference");return;
+                    }
+                    reference_=measured_tcp;
+                }
+                v_.setZero(); w_.setZero();
+                publishPose(reference_*T_FG_.inverse(),reference_);
+                if(state_==State::STOPPING) {state_=State::HOLD;armed_=false;}
+                RCLCPP_WARN_THROTTLE(get_logger(),*get_clock(),1000,
+                    "FAST: no feasible braking candidate; holding reference");
+                return;
+            }
         }
         // Commit all reference state only after the candidate passes.
         // The outgoing legacy controller command is an absolute flange pose.
