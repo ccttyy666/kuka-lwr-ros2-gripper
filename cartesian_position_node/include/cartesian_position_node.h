@@ -23,7 +23,7 @@
 #include <algorithm>
 #include <numeric>
 #include <iostream>
-
+#include <cmath>
 
 // vI is taken by value: the algorithm sorts it, and the same order is applied to several vectors
 void reorder(std::vector<double>& vA, std::vector<size_t> vI)  
@@ -50,7 +50,11 @@ public:
 		ee_vel_pub_ = n->create_publisher<geometry_msgs::msg::TwistStamped>("/cartesian_position/vel/end_effector",10);	
 		sub_ = n->create_subscription<sensor_msgs::msg::JointState>(subname, 10, std::bind(&CartesianPositionNode::callback, this, std::placeholders::_1));
 
-		fk_.init(n);
+		if (!fk_.init(n))
+		{
+			throw std::runtime_error(
+				"Failed to initialize KDL kinematics.");
+		}
 
 		// Tooltip position in the end-effector (lwr_7_link) frame (mm -> m): the entry of tool_configuration.yaml
 		// selected by the "tooltip" parameter
@@ -60,6 +64,37 @@ public:
 		if (!tooltip)
 			throw std::runtime_error("No tooltip '" + tooltip_name + "' in " + tool_config);
 		tool_offset_ = KDL::Vector(tooltip["x"].as<double>(), tooltip["y"].as<double>(), tooltip["z"].as<double>()) / 1000.0;
+		
+		// Optional orientation parameters for backward compatibility.
+		const double roll =
+			tooltip["roll"].as<double>(0.0);
+
+		const double pitch =
+			tooltip["pitch"].as<double>(0.0);
+
+		const double yaw =
+			tooltip["yaw"].as<double>(0.0);
+
+		// Reject invalid tool calibration values.
+		if (!std::isfinite(tool_offset_.x()) ||
+			!std::isfinite(tool_offset_.y()) ||
+			!std::isfinite(tool_offset_.z()) ||
+			!std::isfinite(roll) ||
+			!std::isfinite(pitch) ||
+			!std::isfinite(yaw))
+		{
+			throw std::runtime_error(
+				"Invalid tooltip transformation.");
+		}
+
+		tool_rotation_ = KDL::Rotation::RPY(
+			roll, pitch, yaw);
+
+		RCLCPP_INFO(
+			n_->get_logger(),
+			"TCP RPY in flange frame [rad]: %.6f %.6f %.6f",
+			roll, pitch, yaw);
+
 		RCLCPP_INFO(n_->get_logger(), "Tooltip %s in the end-effector frame [m]: %f %f %f (%s)", tooltip_name.c_str(),
 			tool_offset_.x(), tool_offset_.y(), tool_offset_.z(), tool_config.c_str());
 
@@ -185,6 +220,9 @@ private:
 	rclcpp::Node::SharedPtr n_;
 	KDL::Vector tool_offset_;
 
+	// Flange-to-TCP orientation.
+	KDL::Rotation tool_rotation_ =
+		KDL::Rotation::Identity();
 };
 
 

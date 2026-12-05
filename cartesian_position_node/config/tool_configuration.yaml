@@ -1,15 +1,13 @@
-# Tooltip position in the end-effector frame (lwr_7_link), 
-# unit: mm (read by cartesian_position_node)
+
+# Tooltip transformation relative to lwr_7_link.
+# Translation: mm.
+# Orientation (RPY): rad.
+# Missing orientation parameters default to zero.
+
 needle_cali_tooltip:
   x: -0.659
   y: 2.619
   z: 196.819
-
-# 2026-11-05
-# pin_cali_tooltip:
-#   x: 0.980
-#   y: 0.018
-#   z: 128.706
 
 # 2026-11-24
 pin_cali_tooltip:
@@ -18,6 +16,17 @@ pin_cali_tooltip:
   z: 119.405
 
 sim_tooltip:
-  x: 0
-  y: 0
-  z: 252
+  x: 0.0
+  y: 0.0
+  z: 252.0
+
+# CAD-derived gripper TCP for Gazebo simulation.
+# Consistent with lwr_with_tool.urdf and teleop_planner.yaml.
+gripper_sim_tooltip:
+  x: 0.0
+  y: -411.5
+  z: 98.0
+
+  roll: 1.5707963267948966
+  pitch: -1.5707963267948966
+  yaw: 0.0

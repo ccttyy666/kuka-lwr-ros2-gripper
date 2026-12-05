@@ -236,6 +236,42 @@ public:
 	}
 
 
+	// Compute flange pose and twist using the same KDL chain.
+	// Both results are expressed in the robot base frame.
+	//
+	// pose: flange position [m] and orientation.
+	// twist.vel: linear velocity [m/s].
+	// twist.rot: angular velocity [rad/s].
+	bool computeFlangeState(
+		const KDL::JntArray& q,
+		const KDL::JntArray& q_dot,
+		KDL::Frame& pose,
+		KDL::Twist& twist)
+	{
+		if (!fk_vel_solver_)
+		{
+			return false;
+		}
+
+		KDL::JntArrayVel joint_vel(q, q_dot);
+		KDL::FrameVel frame_vel;
+
+		const int result =
+			fk_vel_solver_->JntToCart(
+				joint_vel, frame_vel);
+
+		if (result < 0)
+		{
+			return false;
+		}
+
+		pose = frame_vel.GetFrame();
+		twist = frame_vel.GetTwist();
+
+		return true;
+	}
+
+
 private:
 	KDL::Chain kdl_chain_;
 	rclcpp::Node::SharedPtr nh_;

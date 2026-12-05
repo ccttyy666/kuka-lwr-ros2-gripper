@@ -9,7 +9,7 @@ from launch_ros.parameter_descriptions import ParameterValue
 def generate_launch_description():
     return LaunchDescription([
         # entry of config/tool_configuration.yaml
-        DeclareLaunchArgument('tooltip', default_value='pin_cali_tooltip'),
+        DeclareLaunchArgument('tooltip', default_value='gripper_cali_tooltip'),
 
         # robot model and kinematic chain, given by the launch file of the robot
         DeclareLaunchArgument('robot_description'),
