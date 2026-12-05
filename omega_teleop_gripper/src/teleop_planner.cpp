@@ -2,7 +2,7 @@
  * teleop_planner.cpp -- online Cartesian reference generator for Omega7 / LWR.
  * Simulation prototype, NOT a safety-rated controller.
  * Input target is TCP; measured feedback is flange, both in lwr_base_link.
- * Planning is performed at the calibrated gripper TCP; output is flange PoseRPY.
+ * Planning is performed at the calibrated gripper TCP; output is TCP PoseStamped or legacy flange PoseRPY.
  * Default: Fast profile, preview only. Explicit publish_robot_commands=true
  * enables command output. Free mode is an opt-in simulation-only direct pose
  * reference; it does not certify target feasibility or physical stopping.
@@ -132,6 +132,9 @@ public:
         // Preview mode is the default: no downstream motion publisher exists.
         // Explicit opt-in is intended only for controlled Gazebo testing.
         send_commands_ = declare_parameter<bool>("publish_robot_commands",false);
+        const auto backend=declare_parameter<std::string>("controller_backend","tcp");
+        if(backend!="tcp" && backend!="flange") throw std::runtime_error("Invalid controller_backend");
+        tcp_backend_=backend=="tcp";
         // Fast remains the default. Free publishes the mapped TCP target after conversion to flange
         // without active-motion interpolation, while keeping the state machine.
         // Operator confirmation and ROS simulation time are only configuration
@@ -171,7 +174,10 @@ public:
         joint_sub_=create_subscription<Joint>("/lwr/joint_states",rclcpp::SensorDataQoS(),[this](Joint::SharedPtr m){jointCallback(*m);});
         // Create the actual robot-command publisher only when explicitly enabled.
         // Preview and state topics are always available for diagnosis.
-        if(send_commands_) command_pub_=create_publisher<Command>("/lwr/one_task_inverse_kinematics/command",1);
+        if(send_commands_) {
+            if(tcp_backend_) tcp_command_pub_=create_publisher<Target>("/lwr/tcp_inverse_kinematics/command",1);
+            else command_pub_=create_publisher<Command>("/lwr/one_task_inverse_kinematics/command",1);
+        }
         preview_pub_=create_publisher<Target>("/teleop/planner_pose",1);
         tcp_pub_=create_publisher<Target>("/teleop/planner_tcp_pose",1);
         active_pub_=create_publisher<Bool>("/teleop/planner_active",1);
@@ -191,7 +197,8 @@ private:
     rclcpp::Subscription<Feedback>::SharedPtr pose_sub_;
     rclcpp::Subscription<Joint>::SharedPtr joint_sub_;
     rclcpp::Publisher<Command>::SharedPtr command_pub_;
-    rclcpp::Publisher<Target>::SharedPtr preview_pub_,tcp_pub_;
+    rclcpp::Publisher<Target>::SharedPtr preview_pub_,tcp_pub_,tcp_command_pub_;
+    bool tcp_backend_=true;
     rclcpp::Publisher<Bool>::SharedPtr active_pub_,fault_pub_;
     rclcpp::TimerBase::SharedPtr timer_;
     // Startup configuration (SI units). Abbreviations:
@@ -533,7 +540,8 @@ private:
     {
         if (state_ != State::ACTIVE) return;
         state_ = State::STOPPING;
-        free_stop_pending_ = free_mode_;
+        free_stop_pending_ = free_mode_ && !tcp_backend_;
+        if(tcp_backend_) {v_.setZero();w_.setZero();target_ok_=false;} // Controller brakes independently.
         armed_ = false;
         RCLCPP_INFO(get_logger(), "STOPPING: decelerating reference");
     }
@@ -554,6 +562,9 @@ private:
     {
         auto msg=[this](const Pose& P){Target m;m.header.stamp=now();m.header.frame_id=root_;m.pose.position.x=P.translation().x();m.pose.position.y=P.translation().y();m.pose.position.z=P.translation().z();Eigen::Quaterniond q(P.linear());q.normalize();m.pose.orientation.x=q.x();m.pose.orientation.y=q.y();m.pose.orientation.z=q.z();m.pose.orientation.w=q.w();return m;};
         preview_pub_->publish(msg(F));tcp_pub_->publish(msg(G));
+        // New backend accepts quaternion TCP references only during ACTIVE.
+        // Its independent clutch and heartbeat gate discards stale goals.
+        if(tcp_command_pub_ && state_==State::ACTIVE) tcp_command_pub_->publish(msg(G));
         if(command_pub_) { Command m;m.id=0;m.position.x=F.translation().x();m.position.y=F.translation().y();m.position.z=F.translation().z();const auto& R=F.linear();m.orientation.roll=std::atan2(R(2,1),R(2,2));m.orientation.pitch=std::atan2(-R(2,0),std::hypot(R(2,1),R(2,2)));m.orientation.yaw=std::atan2(R(1,0),R(0,0));command_pub_->publish(m); }
     }
     // ACTIVE indicates goal tracking only, not physical robot motion.
@@ -576,7 +587,8 @@ private:
         const bool moving=state_==State::ACTIVE||state_==State::STOPPING;
         // ROS graph check is advisory (discovery can lag). Stop competing
         // publishers such as smooth_traj before running command mode.
-        if(command_pub_ && count_publishers("/lwr/one_task_inverse_kinematics/command")>1){
+        if((command_pub_ && count_publishers("/lwr/one_task_inverse_kinematics/command")>1) ||
+           (tcp_command_pub_ && count_publishers("/lwr/tcp_inverse_kinematics/command")>1)){
             if(state_!=State::FAULT)enterFault("Multiple command publishers; stop the other command source");
             armed_=false;release_seen_=false;enable_low_seen_=false;
             return; // Do not compete with another motion command source.
@@ -628,6 +640,14 @@ private:
             if(!pressed_&&!enabled_&&qd_.cwiseAbs().maxCoeff()<=0.03){release_seen_=true;enable_low_seen_=true;state_=State::HOLD;reference_=fault_hold_*T_FG_;reference_set_=true;RCLCPP_INFO(get_logger(),"Fault cleared while released; new press required");}
             return;
         }
+        // TCP backend Quick Stop: the controller brakes measured joint motion.
+        // Diagnostics follow measured TCP until stationary, not the abandoned goal.
+        if(tcp_backend_ && state_==State::STOPPING) {
+            reference_=actual_*T_FG_;reference_set_=true;v_.setZero();w_.setZero();
+            publishPose(actual_,reference_);
+            if(qd_.cwiseAbs().maxCoeff()<=0.03) {state_=State::HOLD;armed_=false;RCLCPP_INFO(get_logger(),"HOLD: measured joints nearly stationary; release and press again");}
+            return;
+        }
         // IDLE/HOLD: wait for an explicit new activation. Reject targets
         // received before the latest arming edge to reduce stale-goal reuse.
         // Since these are independent topics, this is a receive-time handshake,
@@ -642,6 +662,7 @@ private:
                 reference_=actual_*T_FG_;v_.setZero();w_.setZero();free_target_rejected_=false;state_=State::ACTIVE;armed_=false;RCLCPP_INFO(get_logger(),"ACTIVE");
             } else {
                 if(state_==State::HOLD) {
+                    if(tcp_backend_) {publishPose(reference_*T_FG_.inverse(),reference_);return;}
                     if (free_mode_) {
                         const auto result=inspectFreeCandidate(reference_,reference_,dt);
                         if (result==FreeCandidate::INVALID) {enterFault("Invalid Free hold prediction");return;}

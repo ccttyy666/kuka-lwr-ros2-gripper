@@ -11,21 +11,23 @@ teleop_planner:
 
     # Preview mode: do not create the downstream robot-command publisher.
     publish_robot_commands: false
+    controller_backend: tcp # Launch selects TCP or legacy flange controller.
 
+    # Low-speed Fast profile for Gazebo TCP rotation tests.
     # Online trajectory generator (Hz, gains in 1/s).
     planning_frequency: 100.0
     position_gain: 8.0
     orientation_gain: 8.0
 
     # Reference TCP limits (vector norms, expressed in base axes).
-    max_linear_velocity: 0.2       # m/s
-    max_angular_velocity: 0.5       # rad/s
-    max_linear_acceleration: 0.3    # m/s^2
-    max_angular_acceleration: 2.0   # rad/s^2
+    max_linear_velocity: 0.08       # m/s
+    max_angular_velocity: 0.20       # rad/s
+    max_linear_acceleration: 0.30    # m/s^2
+    max_angular_acceleration: 1.0   # rad/s^2
 
     # Reference-to-goal deadbands; velocity ramps down within these distances.
-    position_tolerance: 0.005     # m
-    orientation_tolerance: 0.02   # rad
+    position_tolerance: 0.001     # m
+    orientation_tolerance: 0.005   # rad
 
     # Receive-time watchdog for target, enable, clutch and measured feedback.
     communication_timeout: 0.2     # s

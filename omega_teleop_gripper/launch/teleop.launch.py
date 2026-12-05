@@ -104,6 +104,7 @@ def launch_setup(context):
         output='screen',
         parameters=profile_files + [{'use_sim_time': sim_time,
                      'publish_robot_commands': publish_commands,
+                     'controller_backend': LaunchConfiguration('controller_backend'),
                      'free_mode': profile == 'free', 'confirm_gazebo_only': confirmed}],
         condition=IfCondition(LaunchConfiguration('start_planner')),
     )
@@ -148,6 +149,9 @@ def generate_launch_description():
     arguments.append(DeclareLaunchArgument(
         'profile', default_value='fast', choices=['fast', 'free'],
         description='Fast online planning or Free direct tracking (simulation only).'))
+    arguments.append(DeclareLaunchArgument(
+        'controller_backend', default_value='tcp', choices=['tcp', 'flange'],
+        description='Match the active ros2_control controller.'))
     # Resolve launch configurations only after argument declarations have
     # been evaluated. This also permits conditional environment checks.
     return LaunchDescription(arguments + [OpaqueFunction(function=launch_setup)])
