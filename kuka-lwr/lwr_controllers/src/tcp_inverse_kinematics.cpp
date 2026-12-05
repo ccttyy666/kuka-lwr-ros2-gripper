@@ -39,36 +39,26 @@ bool TcpInverseKinematics::configure(NodeParameters& n) {
     urdf::Model model;if(!model.initString(xml))return false;
     for(int i=0;i<7;++i){auto j=model.getJoint(joint_handles_[i].name);if(!j||!j->limits||!std::isfinite(j->limits->velocity)||j->limits->velocity<=0)return false;lo_(i)=joint_limits_.min(i);hi_(i)=joint_limits_.max(i);hard_speed_(i)=j->limits->velocity;speed_(i)=std::min(joint_cap,hard_speed_(i));if(!std::isfinite(lo_(i))||!std::isfinite(hi_(i))||hi_(i)-lo_(i)<=2*margin)return false;}
     fk_=std::make_unique<KDL::ChainFkSolverPos_recursive>(kdl_chain_);jac_=std::make_unique<KDL::ChainJntToJacSolver>(kdl_chain_);
-    goal_sub_=n.node()->create_subscription<Target>("/lwr/tcp_inverse_kinematics/command",1,[this](Target::ConstSharedPtr m){goal(*m);});
-    clutch_sub_=n.node()->create_subscription<Bool>("/teleop/clutch",1,[this](Bool::ConstSharedPtr m){signal(m->data,0);});
-    enable_sub_=n.node()->create_subscription<Bool>("/teleop/enabled",1,[this](Bool::ConstSharedPtr m){signal(m->data,1);});
-    active_sub_=n.node()->create_subscription<Bool>("/teleop/planner_active",1,[this](Bool::ConstSharedPtr m){signal(m->data,2);});
-    RCLCPP_INFO(n.node()->get_logger(),"Experimental TCP IK configured (Gazebo only). Release pedal before enabling.");return true;
+    goal_sub_=n.node()->create_subscription<Target>("~/command",1,
+        [this](Target::ConstSharedPtr m){goal(*m);});
+    RCLCPP_INFO(n.node()->get_logger(),"Generic TCP IK configured (Gazebo only)");return true;
 }
 void TcpInverseKinematics::starting(const rclcpp::Time&) {
-    std::lock_guard<std::mutex> lock(mutex_);input_=Input{};snapshot_=Input{};blocked_epoch_=0;tracking_=false;braking_=false;qprev_.setZero();
+    std::lock_guard<std::mutex> lock(mutex_);input_=Input{};snapshot_=Input{};hard_fault_=false;resume_after_=Clock::now();tracking_=false;braking_=false;qprev_.setZero();
     for(int i=0;i<7;++i){qcmd_(i)=joint_handles_[i].getPosition();if(!std::isfinite(qcmd_(i))||qcmd_(i)<lo_(i)||qcmd_(i)>hi_(i))throw std::runtime_error("Invalid joint state at TCP controller activation");}
     write(qcmd_);
 }
-void TcpInverseKinematics::signal(bool value,int which) {
-    const auto now=Clock::now();std::lock_guard<std::mutex> lock(mutex_);auto& s=input_;
-    // Any heartbeat gap invalidates the current arm. A fresh release and low
-    // enable heartbeat must be observed before another rising pedal edge.
-    Time old=which==0?s.ct:which==1?s.et:s.at;
-    if(old!=Time{}&&!fresh(old,now,timeout_)){s.armed=false;s.valid=false;s.release=false;s.low=false;}
-    if(which==0){const bool previous=s.clutch;s.clutch=value;s.ct=now;
-        if(!value){s.release=true;s.armed=false;s.valid=false;s.ff.setZero();}
-        else if(!previous&&s.release&&s.low){++s.epoch;s.armed=true;s.valid=false;s.release=false;s.low=false;}
-    }else if(which==1){s.enabled=value;s.et=now;if(!value){if(!s.clutch)s.low=true;else s.armed=false;s.valid=false;s.ff.setZero();}}
-    else{const bool was=s.active;s.active=value;s.at=now;if(!value){s.valid=false;s.ff.setZero();if(was&&s.clutch)s.armed=false;}}
-}
 void TcpInverseKinematics::goal(const Target& m) {
     const auto now=Clock::now();std::lock_guard<std::mutex> lock(mutex_);auto& s=input_;
-    if(!s.armed||!s.clutch||!s.enabled||!s.active||!fresh(s.ct,now,timeout_)||!fresh(s.et,now,timeout_)||!fresh(s.at,now,timeout_))return;
+    // Advisory ROS graph guard: both planners must never publish concurrently.
+    if(emergency_stop_.load() || nh_.node()->count_publishers("/lwr/tcp_inverse_kinematics/command")!=1) {
+        s.valid=false; s.ff.setZero(); return;
+    }
     Eigen::Quaterniond q(m.pose.orientation.w,m.pose.orientation.x,m.pose.orientation.y,m.pose.orientation.z);
     V3 p(m.pose.position.x,m.pose.position.y,m.pose.position.z);
     const double stamp=static_cast<double>(m.header.stamp.sec)+1e-9*m.header.stamp.nanosec;
-    if(m.header.frame_id!="lwr_base_link"||!p.allFinite()||!q.coeffs().allFinite()||std::abs(q.norm()-1)>0.01||stamp<=0){s.valid=false;s.armed=false;return;}
+    const double age=nh_.node()->now().seconds()-stamp;
+    if(m.header.frame_id!="lwr_base_link"||!p.allFinite()||!q.coeffs().allFinite()||std::abs(q.norm()-1)>0.01||stamp<=0||!std::isfinite(age)||age < -0.05||age>timeout_){s.valid=false;s.ff.setZero();return;}
     Pose next=Pose::Identity();next.translation()=p;next.linear()=q.normalized().toRotationMatrix();
     V6 ff=V6::Zero();const double dt=stamp-s.stamp;
     // Differentiate only successive fresh reference poses. First command and
@@ -81,24 +71,29 @@ void TcpInverseKinematics::stopAt(const V7& q) {qcmd_=q.cwiseMax(lo_).cwiseMin(h
 void TcpInverseKinematics::update_command(const rclcpp::Time&,const rclcpp::Duration& period) {
     V7 q,qd;for(int i=0;i<7;++i){q(i)=joint_handles_[i].getPosition();qd(i)=joint_handles_[i].getVelocity();}
     const double dt=period.seconds();const auto now=Clock::now();
-    if(!q.allFinite()||!qd.allFinite()){blocked_epoch_=snapshot_.epoch;tracking_=false;braking_=false;qprev_.setZero();write(qcmd_);return;}
+    if(!q.allFinite()||!qd.allFinite()){hard_fault_=true;tracking_=false;braking_=false;qprev_.setZero();write(qcmd_);return;}
     {std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock);if(lock.owns_lock())snapshot_=input_;}
     const auto& s=snapshot_;
-    if(!std::isfinite(dt)||dt<=0||dt>0.05||emergency_stop_.load()||(q.array()<lo_.array()).any()||(q.array()>hi_.array()).any()||(qd.array().abs()>hard_speed_.array()).any()) {blocked_epoch_=s.epoch;stopAt(q);return;}
+    if(hard_fault_) {write(qcmd_);return;}
+    if(!std::isfinite(dt)||dt<=0||dt>0.05||emergency_stop_.load()||(q.array()<lo_.array()).any()||(q.array()>hi_.array()).any()||(qd.array().abs()>hard_speed_.array()).any()) {hard_fault_=true;stopAt(q);return;}
     qk_.data=q;KDL::Frame f;
-    if(fk_->JntToCart(qk_,f)<0||jac_->JntToJac(qk_,J_)<0||!J_.data.allFinite()){blocked_epoch_=s.epoch;stopAt(q);return;}
+    if(fk_->JntToCart(qk_,f)<0||jac_->JntToJac(qk_,J_)<0||!J_.data.allFinite()){hard_fault_=true;stopAt(q);return;}
     const M67 JF=J_.data;Eigen::JacobiSVD<M67> sf(JF,Eigen::ComputeFullU|Eigen::ComputeFullV);
     const double sig=sf.singularValues().minCoeff();
-    if(!std::isfinite(sig)||sig<sigma_stop){blocked_epoch_=s.epoch;stopAt(q);return;}
-    const bool live=s.armed&&s.epoch!=blocked_epoch_&&s.clutch&&s.enabled&&s.active&&s.valid&&fresh(s.ct,now,timeout_)&&fresh(s.et,now,timeout_)&&fresh(s.at,now,timeout_)&&fresh(s.gt,now,timeout_);
+    if(!std::isfinite(sig)||sig<sigma_stop){hard_fault_=true;stopAt(q);return;}
+    const bool live=s.valid && fresh(s.gt,now,timeout_) && s.gt>resume_after_;
     V7 desired=V7::Zero();
-    if(braking_ && live) blocked_epoch_=s.epoch; // Require a new press after braking.
-    if(!live){
-        if(tracking_){ // Quick stop: abandon the old Cartesian target. Brake from measured motion.
-            blocked_epoch_=s.epoch;tracking_=false;braking_=true;qcmd_=q;qprev_=qd.cwiseMax(-speed_).cwiseMin(speed_);
-        }
-        if(!braking_){write(qcmd_);return;}
-    }else if(!braking_){
+    // Watchdog/invalid input: abandon stale target and brake measured motion.
+    // Commands arriving during braking cannot interrupt it.
+    if(!live && tracking_) {
+        tracking_=false;braking_=true;qcmd_=q;
+        qprev_=qd.cwiseMax(-speed_).cwiseMin(speed_);
+    }
+    if(braking_) {
+        // desired remains zero until the bounded joint braking step finishes.
+    } else if(!live) {
+        write(qcmd_);return;
+    } else {
         if(!tracking_){qcmd_=q;qprev_.setZero();tracking_=true;}
         double x,y,z,w;f.M.GetQuaternion(x,y,z,w);Pose F=Pose::Identity();F.linear()=Eigen::Quaterniond(w,x,y,z).normalized().toRotationMatrix();F.translation()=V3(f.p.x(),f.p.y(),f.p.z());
         const Pose G=F*T_FG_;const V3 r=F.linear()*T_FG_.translation();
@@ -106,7 +101,7 @@ void TcpInverseKinematics::update_command(const rclcpp::Time&,const rclcpp::Dura
         // Shift the Jacobian reference point, retaining base-frame axes.
         for(int i=0;i<7;++i){const V3 omega=JF.block<3,1>(3,i);JG.block<3,1>(0,i)+=omega.cross(r);}
         V6 e;e.head<3>()=s.goal.translation()-G.translation();e.tail<3>()=logR(s.goal.linear()*G.linear().transpose());
-        if(!e.allFinite()||e.head<3>().norm()>0.35||e.tail<3>().norm()>1.5){blocked_epoch_=s.epoch;stopAt(q);return;}
+        if(!e.allFinite()||e.head<3>().norm()>0.35||e.tail<3>().norm()>1.5){hard_fault_=true;stopAt(q);return;}
         V6 twist;twist.head<3>()=cap(s.ff.head<3>()+kp_*e.head<3>(),0.12);twist.tail<3>()=cap(s.ff.tail<3>()+kr_*e.tail<3>(),0.35);
         // Weighted DLS gives TCP position more influence, not strict task priority.
         JG.topRows<3>()*=weight_;twist.head<3>()*=weight_;
@@ -115,7 +110,7 @@ void TcpInverseKinematics::update_command(const rclcpp::Time&,const rclcpp::Dura
         const double damping=0.01+0.29*(1-ratio)*(1-ratio);
         V6 inv;for(int i=0;i<6;++i)inv(i)=singular(i)/(singular(i)*singular(i)+damping*damping);
         desired=svd.matrixV().leftCols<6>()*inv.asDiagonal()*svd.matrixU().transpose()*twist;
-        if(!desired.allFinite()){blocked_epoch_=s.epoch;stopAt(q);return;}
+        if(!desired.allFinite()){hard_fault_=true;stopAt(q);return;}
         // Scale the entire joint velocity vector, preserving its direction.
         double scale=1.;for(int i=0;i<7;++i)if(std::abs(desired(i))>speed_(i))scale=std::min(scale,speed_(i)/std::abs(desired(i)));
         desired*=scale*ratio;
@@ -127,7 +122,7 @@ void TcpInverseKinematics::update_command(const rclcpp::Time&,const rclcpp::Dura
     velocity*=scale;
     V7 next=(qcmd_+velocity*dt).cwiseMax(q-V7::Constant(max_lead)).cwiseMin(q+V7::Constant(max_lead)).cwiseMax(lo_).cwiseMin(hi_);
     qprev_=(next-qcmd_)/dt;qcmd_=next;write(qcmd_);
-    if(braking_&&velocity.cwiseAbs().maxCoeff()<1e-6){braking_=false;qprev_.setZero();}
+    if(braking_&&velocity.cwiseAbs().maxCoeff()<1e-6){braking_=false;qprev_.setZero();resume_after_=Clock::now();}
 }
 }
 PLUGINLIB_EXPORT_CLASS(lwr_controllers::TcpInverseKinematics,controller_interface::ControllerInterface)
