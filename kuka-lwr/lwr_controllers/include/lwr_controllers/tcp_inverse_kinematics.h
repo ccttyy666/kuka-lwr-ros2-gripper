@@ -47,6 +47,7 @@ private:
     Pose T_FG_=Pose::Identity();
     V7 qcmd_=V7::Zero(),qprev_=V7::Zero(),lo_=V7::Zero(),hi_=V7::Zero(),speed_=V7::Zero(),hard_speed_=V7::Zero();
     double kp_=6.,kr_=4.,weight_=2.,timeout_=0.15,ff_v_=0.08,ff_w_=0.2;
+//kp_ is position error gain, kr_ is roatation error gain, ff_v is max linear forward feedback velocity, ff_w_ is max angular forward feedback velocity 
     rclcpp::Subscription<Target>::SharedPtr goal_sub_;
     static V3 logR(const Eigen::Matrix3d& R);
     static V3 cap(const V3& v,double max);
