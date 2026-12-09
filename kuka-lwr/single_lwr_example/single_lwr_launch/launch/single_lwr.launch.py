@@ -21,7 +21,9 @@ def generate_launch_description():
     # robotHW configurations (ROS 1: rosparam load hw_interface.yaml -> /lwr/root, /lwr/tip)
     hw_interface = yaml.safe_load((robot / 'config/hw_interface.yaml').read_text())['lwr']
     # controller configurations (ROS 1: rosparam load controllers.yaml)
-    controllers = str(robot / 'config/controllers.yaml')
+    controllers = LaunchConfiguration('controllers_file')
+    default_controllers = str(robot / 'config/controllers.yaml')
+    real_controllers = Path.home() / '.config/lwr_tcp/generated/controllers_single_lwr_launch.yaml'
 
     use_lwr_sim = LaunchConfiguration('use_lwr_sim')
     lwr_powered = LaunchConfiguration('lwr_powered')
@@ -58,6 +60,7 @@ def generate_launch_description():
         DeclareLaunchArgument('file', default_value=str(robot / 'config/980241-FRI-Driver.init')),
 
         DeclareLaunchArgument('t1_limits', default_value='false'),
+        DeclareLaunchArgument('controllers_file', default_value=PythonExpression(["'", str(real_controllers), "' if '", use_lwr_sim, "'.lower() in ('false','0') and '", lwr_powered, "'.lower() in ('true','1') and " + str(real_controllers.is_file()) + " else '", default_controllers, "'"]), description='Automatically select matching commissioned FRI configuration if available.'),
         DeclareLaunchArgument('controllers', default_value='joint_trajectory_controller'),
         DeclareLaunchArgument('stopped_controllers', default_value='gravity_compensation_controller'),
 
