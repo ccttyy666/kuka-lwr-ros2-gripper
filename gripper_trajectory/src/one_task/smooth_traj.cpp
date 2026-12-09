@@ -157,16 +157,31 @@ private:
             1.0,  0.0,  0.0
         ).finished();
 
-    bool hardware_mode_=false;
+    bool hardware_mode_ = false;
+    bool motion_authorized_ = false;
     double hardware_joint_cap_=0.5;
     std::vector<double> hardware_lo_,hardware_hi_;
     void load_tcp_profile() {
         const auto deployment=nh->declare_parameter<std::string>("deployment_mode","simulation");
         if(deployment!="simulation"&&deployment!="hardware") throw std::runtime_error("Invalid deployment_mode");
         hardware_mode_=deployment=="hardware";
-        const bool authorized=nh->declare_parameter<bool>("hardware_motion_enabled",false);
-        if(nh->get_parameter("use_sim_time").as_bool()==hardware_mode_ || (hardware_mode_&&!authorized))
-            throw std::runtime_error("Smooth trajectory profile/clock mismatch or hardware motion disabled");
+        // Validate the deployment profile and clock configuration.
+        const bool authorized =
+            nh->declare_parameter<bool>("hardware_motion_enabled", false);
+
+        if (nh->get_parameter("use_sim_time").as_bool() == hardware_mode_) {
+            throw std::runtime_error(
+                "Smooth trajectory profile/clock mismatch");
+        }
+
+        // Allow read-only hardware initialization without motion authorization.
+        motion_authorized_ = !hardware_mode_ || authorized;
+
+        if (!motion_authorized_) {
+            RCLCPP_WARN(
+                nh->get_logger(),
+                "Hardware preview mode: motion commands disabled.");
+        }
         const std::vector<double> sim_p{p_FG(0),p_FG(1),p_FG(2)};
         std::vector<double> sim_R;for(int i=0;i<3;++i)for(int j=0;j<3;++j)sim_R.push_back(R_FG(i,j));
         const auto p=nh->declare_parameter<std::vector<double>>("tcp_translation",hardware_mode_?std::vector<double>{}:sim_p);
@@ -278,6 +293,11 @@ private:
     // Retain flange candidates internally for the original preflight and
     // predictive safety model. Convert only at the output boundary.
     void publish_tcp_command(const lwr_controllers::msg::PoseRPY& flange) {
+        // Never publish robot commands in read-only preview mode.
+        if (!motion_authorized_) {
+            return;
+        }
+        
         if(motion_fault) return;
         if(!command_link_ready() || nh->now().nanoseconds()<=0) {
             trigger_motion_fault("TCP command link or clock invalid");return;
@@ -465,6 +485,14 @@ private:
     }
 
     bool can_accept_action() {
+        
+        if (!motion_authorized_) {
+            RCLCPP_WARN(
+                nh->get_logger(),
+                "Hardware preview mode. Action rejected.");
+            return false;
+        }
+        
         if (motion_fault) {
             RCLCPP_WARN(nh->get_logger(), "Motion fault. Ignoring action.");
             return false;
